@@ -1,0 +1,35 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: dms_db
+      POSTGRES_USER: dms_user
+      POSTGRES_PASSWORD: dms_password
+    volumes:
+      - dms_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dms_user -d dms_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SECRET_KEY: "${SECRET_KEY:-change-this-in-production}"
+      DEBUG: "False"
+      ALLOWED_HOSTS: "*"
+      DATABASE_URL: "postgresql://dms_user:dms_password@db:5432/dms_db"
+      TIME_ZONE: "Asia/Kolkata"
+      CORS_ALLOW_ALL_ORIGINS: "True"
+      ENABLE_IN_PROCESS_SCHEDULER: "True"
+    ports:
+      - "8000:8000"
+
+volumes:
+  dms_pg_data:

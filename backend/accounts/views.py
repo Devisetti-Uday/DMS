@@ -1,0 +1,373 @@
+"""Views for Authentication, Device Binding, Organizations, Profile, and Employee Management."""
+
+import base64
+import io
+import qrcode
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import permissions, status
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from accounts.models import (
+    AuthSession,
+    DeviceInstallation,
+    Employee,
+    Organization,
+    OrganizationLocation,
+    OrganizationQR,
+)
+from accounts.permissions import IsOrganizationMember, IsOwner
+from accounts.serializers import (
+    EmployeeCreateSerializer,
+    EmployeePasswordResetSerializer,
+    EmployeeSerializer,
+    EmployeeUpdateSerializer,
+    LoginSerializer,
+    OrganizationLocationSerializer,
+    OrganizationLoginEmployeeSerializer,
+    OrganizationQRSerializer,
+    OrganizationSerializer,
+)
+
+
+class OrganizationListView(APIView):
+    """Public list of active organizations for initial app setup."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request):
+        orgs = Organization.objects.filter(is_active=True).order_by("name")
+        serializer = OrganizationSerializer(orgs, many=True, context={"request": request})
+        return Response({"organizations": serializer.data})
+
+
+class OrganizationEmployeesForLoginView(APIView):
+    """Public list of active employees under a selected organization for the login dropdown."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def get(self, request, org_id):
+        org = get_object_or_404(Organization, pk=org_id, is_active=True)
+        employees = Employee.objects.filter(organization=org, is_active=True).order_by("name")
+        serializer = OrganizationLoginEmployeeSerializer(employees, many=True)
+        return Response(
+            {
+                "organization": OrganizationSerializer(org, context={"request": request}).data,
+                "employees": serializer.data,
+            }
+        )
+
+
+class LoginView(APIView):
+    """Authenticates employee, binds device installation, and enforces single active session."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        serializer = LoginSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        org = get_object_or_404(Organization, pk=data["organization_id"], is_active=True)
+        employee = get_object_or_404(
+            Employee,
+            pk=data["employee_id"],
+            organization=org,
+            is_active=True,
+        )
+
+        installation_uuid = data["installation_uuid"]
+
+        # Verify password before revealing session binding state? Wait: check binding first if device is already bound.
+        existing_binding = DeviceInstallation.objects.filter(installation_uuid=installation_uuid).first()
+        if existing_binding and existing_binding.employee_id != employee.id:
+            return Response(
+                {
+                    "detail": (
+                        "This device installation is already bound to another employee account. "
+                        "Account switching is not allowed on the same installation."
+                    )
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not employee.check_password(data["password"]):
+            return Response({"detail": "Invalid password."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        with transaction.atomic():
+            # Lock the employee row to prevent concurrent login races from Phone A and Phone B
+            locked_employee = Employee.objects.select_for_update().get(pk=employee.pk)
+
+            # Deactivate any naturally expired sessions first
+            now = timezone.now()
+            AuthSession.objects.filter(
+                employee=locked_employee,
+                is_active=True,
+                expires_at__lte=now,
+            ).update(is_active=False, logged_out_at=now)
+
+            # Check if there is an active session on ANOTHER device installation
+            other_active = (
+                AuthSession.objects.select_related("device_installation")
+                .filter(employee=locked_employee, is_active=True)
+                .exclude(device_installation__installation_uuid=installation_uuid)
+                .first()
+            )
+            if other_active is not None:
+                return Response(
+                    {
+                        "detail": (
+                            "This account is already logged in on another device. "
+                            "Only one active session per employee is permitted."
+                        ),
+                        "code": "ACTIVE_SESSION_EXISTS",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            # Bind or refresh device installation
+            installation, _ = DeviceInstallation.objects.update_or_create(
+                installation_uuid=installation_uuid,
+                defaults={
+                    "organization": org,
+                    "employee": locked_employee,
+                    "device_name": data.get("device_name", ""),
+                },
+            )
+
+            # Deactivate any prior active sessions for this same installation (e.g., after swipe-away re-login)
+            AuthSession.objects.filter(
+                employee=locked_employee,
+                device_installation=installation,
+                is_active=True,
+            ).update(is_active=False, logged_out_at=now)
+
+            session, raw_token = AuthSession.create_session(locked_employee, installation)
+
+        return Response(
+            {
+                "token": raw_token,
+                "expires_at": session.expires_at,
+                "employee": EmployeeSerializer(locked_employee, context={"request": request}).data,
+                "organization": OrganizationSerializer(org, context={"request": request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class SessionValidateView(APIView):
+    """Validates active session token and returns current user/organization state."""
+
+    permission_classes = [IsOrganizationMember]
+
+    def get(self, request):
+        return Response(
+            {
+                "valid": True,
+                "expires_at": request.auth_session.expires_at,
+                "employee": EmployeeSerializer(request.user, context={"request": request}).data,
+                "organization": OrganizationSerializer(
+                    request.user.organization, context={"request": request}
+                ).data,
+            }
+        )
+
+
+class LogoutView(APIView):
+    """Deactivates current session while keeping device installation record intact."""
+
+    permission_classes = [IsOrganizationMember]
+
+    def post(self, request):
+        request.auth_session.deactivate()
+        return Response({"detail": "Logged out successfully."})
+
+
+class ProfileView(APIView):
+    """Read-only profile endpoint for all roles (+ monthly attendance summary for staff)."""
+
+    permission_classes = [IsOrganizationMember]
+
+    def get(self, request):
+        from attendance.services import get_monthly_attendance_summary
+
+        user = request.user
+        data = {
+            "employee": EmployeeSerializer(user).data,
+            "organization": OrganizationSerializer(user.organization).data,
+        }
+        # Include monthly summary in Profile for Employee & Computer Operator
+        if not user.is_owner:
+            now_ist = timezone.localtime(timezone.now())
+            data["monthly_attendance_summary"] = get_monthly_attendance_summary(
+                employee=user,
+                year=now_ist.year,
+                month=now_ist.month,
+            )
+        return Response(data)
+
+
+class EmployeeListCreateView(APIView):
+    """Owner-only list and creation of employees within their organization."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        employees = Employee.objects.filter(organization=request.user.organization).order_by("name")
+        serializer = EmployeeSerializer(employees, many=True, context={"request": request})
+        return Response({"employees": serializer.data})
+
+    def post(self, request):
+        serializer = EmployeeCreateSerializer(
+            data=request.data,
+            context={"organization": request.user.organization},
+        )
+        serializer.is_valid(raise_exception=True)
+        employee = serializer.save()
+        return Response(
+            {"employee": EmployeeSerializer(employee, context={"request": request}).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class EmployeeDetailUpdateView(APIView):
+    """Owner-only view & edit of an employee in their organization."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request, employee_id):
+        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        return Response({"employee": EmployeeSerializer(employee, context={"request": request}).data})
+
+    def patch(self, request, employee_id):
+        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        serializer = EmployeeUpdateSerializer(
+            data=request.data,
+            context={"employee": employee},
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.update(employee, serializer.validated_data)
+
+        # If employee deactivated, revoke active sessions immediately
+        if not employee.is_active:
+            AuthSession.objects.filter(employee=employee, is_active=True).update(
+                is_active=False,
+                logged_out_at=timezone.now(),
+            )
+
+        return Response({"employee": EmployeeSerializer(employee, context={"request": request}).data})
+
+
+class EmployeePasswordResetView(APIView):
+    """Owner-only password reset for an employee in their organization."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, employee_id):
+        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        serializer = EmployeePasswordResetSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        employee.set_password(serializer.validated_data["password"])
+        employee.save(update_fields=["password", "updated_at"])
+
+        # Force re-login on password change if not resetting own current session
+        if employee.pk != request.user.pk:
+            AuthSession.objects.filter(employee=employee, is_active=True).update(
+                is_active=False,
+                logged_out_at=timezone.now(),
+            )
+
+        return Response({"detail": "Password reset successfully."})
+
+
+class OrganizationLocationView(APIView):
+    """Owner-only view and update of organization reference location (100m attendance radius)."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        location = OrganizationLocation.objects.filter(organization=request.user.organization).first()
+        if not location:
+            return Response({"location": None})
+        return Response({"location": OrganizationLocationSerializer(location).data})
+
+    def put(self, request):
+        existing = OrganizationLocation.objects.filter(organization=request.user.organization).first()
+        serializer = OrganizationLocationSerializer(instance=existing, data=request.data)
+        serializer.is_valid(raise_exception=True)
+        location, _ = OrganizationLocation.objects.update_or_create(
+            organization=request.user.organization,
+            defaults={
+                "latitude": serializer.validated_data["latitude"],
+                "longitude": serializer.validated_data["longitude"],
+                "radius_meters": 100,
+                "updated_by": request.user,
+            },
+        )
+        return Response(
+            {
+                "detail": "Organization location updated successfully.",
+                "location": OrganizationLocationSerializer(location).data,
+            }
+        )
+
+
+def _render_qr_base64(token: str) -> str:
+    qr = qrcode.QRCode(version=1, box_size=8, border=2)
+    qr.add_data(token)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+class OrganizationQRView(APIView):
+    """Owner-only view of the organization's fixed QR code."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        qr_obj, created = OrganizationQR.objects.get_or_create(
+            organization=request.user.organization,
+            defaults={
+                "qr_token": OrganizationQR.generate_token(request.user.organization_id),
+                "regenerated_by": request.user,
+            },
+        )
+        return Response(
+            {
+                "qr": OrganizationQRSerializer(qr_obj).data,
+                "qr_image_base64": _render_qr_base64(qr_obj.qr_token),
+            }
+        )
+
+
+class OrganizationQRRegenerateView(APIView):
+    """Owner-only regeneration of the organization's QR code."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        qr_obj, created = OrganizationQR.objects.get_or_create(
+            organization=request.user.organization,
+            defaults={
+                "qr_token": OrganizationQR.generate_token(request.user.organization_id),
+                "regenerated_by": request.user,
+            },
+        )
+        if not created:
+            qr_obj.regenerate(user=request.user)
+        return Response(
+            {
+                "detail": "Organization QR code regenerated.",
+                "qr": OrganizationQRSerializer(qr_obj).data,
+                "qr_image_base64": _render_qr_base64(qr_obj.qr_token),
+            }
+        )
