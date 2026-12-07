@@ -1,10 +1,11 @@
 
 """Management command to register an Organization and initial Owner account."""
 
+from getpass import getpass
+
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils.text import slugify
-from getpass import getpass
 
 from accounts.models import (
     Employee,
@@ -18,34 +19,60 @@ class Command(BaseCommand):
     help = "Creates an organization with an initial Owner account and QR configuration."
 
     def add_arguments(self, parser):
-        parser.add_argument("--org-name", required=True, help="Organization display name")
-        parser.add_argument("--org-code", required=False, help="Unique organization slug")
-        parser.add_argument("--owner-name", required=True, help="Initial Owner name")
-        parser.add_argument("--owner-mobile", required=True, help="Initial Owner mobile number")
-        parser.add_argument("--owner-password",required=False,help="Initial Owner password (otherwise prompted securely)")
-        parser.add_argument("--lat", type=float, required=False, help="Optional initial latitude")
-        parser.add_argument("--lng", type=float, required=False, help="Optional initial longitude")
+        pass
 
     def handle(self, *args, **options):
-        org_name = options["org_name"].strip()
-        org_code = (options.get("org_code") or slugify(org_name)).strip()
-        owner_name = options["owner_name"].strip()
-        owner_mobile = options["owner_mobile"].strip()
-        owner_password = options.get("owner_password") or getpass("Enter initial Owner password: ")
+        self.stdout.write(self.style.SUCCESS("\n===== DMS INITIAL SETUP =====\n"))
 
-        lat = options.get("lat")
-        lng = options.get("lng")
+        # Organization details
+        org_name = input("Enter Organization name: ").strip()
+        org_code = slugify(org_name)
 
-        if not org_name or not org_code or not owner_name or not owner_mobile:
-            raise CommandError("Organization name, code, owner name and mobile are required.")
+        # Owner details
+        owner_name = input("Enter Owner name: ").strip()
+        owner_mobile = input("Enter Owner mobile number: ").strip()
+
+        # Secure password input
+        owner_password = getpass("Enter Owner password: ")
+        confirm_password = getpass("Re-enter Owner password: ")
+
+        # Optional organization location
+        set_location = input(
+            "Do you want to set organization location now? (y/N): "
+        ).strip().lower()
+
+        lat = None
+        lng = None
+
+        if set_location == "y":
+            try:
+                lat = float(input("Enter organization latitude: ").strip())
+                lng = float(input("Enter organization longitude: ").strip())
+            except ValueError:
+                raise CommandError("Invalid latitude or longitude.")
+
+            if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+                raise CommandError("Latitude or longitude is outside valid ranges.")
+
+        # Validate required details
+        if not org_name or not org_code:
+            raise CommandError("Organization name cannot be empty.")
+
+        if not owner_name:
+            raise CommandError("Owner name cannot be empty.")
+
+        if not owner_mobile:
+            raise CommandError("Owner mobile number cannot be empty.")
 
         if not owner_password:
             raise CommandError("Owner password cannot be empty.")
 
-        if (lat is None) != (lng is None):
-            raise CommandError("Provide both --lat and --lng, or neither.")
+        if owner_password != confirm_password:
+            raise CommandError("Passwords do not match.")
 
+        # Create organization, owner and QR configuration atomically
         with transaction.atomic():
+
             org, created = Organization.objects.get_or_create(
                 code=org_code,
                 defaults={
@@ -57,12 +84,21 @@ class Command(BaseCommand):
             if created:
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"Created organization: {org.name} (id={org.id})"
+                        f"Created Organization: {org.name} (ID: {org.id})"
                     )
                 )
             else:
-                self.stdout.write(f"Using existing organization: {org.name} (id={org.id})")
+                if org.name != org_name:
+                    raise CommandError(
+                        "An organization with this generated code already exists "
+                        "under a different name. Please check the organization name."
+                    )
 
+                self.stdout.write(
+                    f"Using existing Organization: {org.name} (ID: {org.id})"
+                )
+
+            # Find existing Owner
             owner = Employee.objects.filter(
                 organization=org,
                 mobile_number=owner_mobile,
@@ -71,11 +107,14 @@ class Command(BaseCommand):
             if owner:
                 if owner.category != Employee.CategoryChoices.OWNER:
                     raise CommandError(
-                        "The supplied mobile number belongs to an existing "
+                        "This mobile number belongs to an existing "
                         "non-Owner employee. Use a different mobile number."
                     )
 
-                self.stdout.write(f"Using existing Owner: {owner.name} (id={owner.id})")
+                self.stdout.write(
+                    f"Using existing Owner: {owner.name} (ID: {owner.id})"
+                )
+
             else:
                 owner = Employee.objects.create_employee(
                     organization=org,
@@ -87,10 +126,11 @@ class Command(BaseCommand):
 
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"Created Owner: {owner.name} (id={owner.id})"
+                        f"Created Owner: {owner.name} (ID: {owner.id})"
                     )
                 )
 
+            # Generate organization QR configuration
             _, qr_created = OrganizationQR.objects.get_or_create(
                 organization=org,
                 defaults={
@@ -100,10 +140,17 @@ class Command(BaseCommand):
             )
 
             if qr_created:
-                self.stdout.write(self.style.SUCCESS("Generated organization QR configuration."))
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        "Organization QR configuration generated."
+                    )
+                )
             else:
-                self.stdout.write("Organization QR configuration already exists.")
+                self.stdout.write(
+                    "Organization QR configuration already exists."
+                )
 
+            # Configure initial organization location if provided
             if lat is not None and lng is not None:
                 OrganizationLocation.objects.update_or_create(
                     organization=org,
@@ -114,4 +161,13 @@ class Command(BaseCommand):
                         "updated_by": owner,
                     },
                 )
-                self.stdout.write(self.style.SUCCESS("Configured OrganizationLocation."))
+
+                self.stdout.write(
+                    self.style.SUCCESS(
+                        "Organization location configured successfully."
+                    )
+                )
+
+        self.stdout.write(
+            self.style.SUCCESS("\n===== DMS INITIAL SETUP COMPLETED =====")
+        )
