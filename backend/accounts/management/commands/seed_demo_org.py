@@ -4,6 +4,7 @@
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils.text import slugify
+from getpass import getpass
 
 from accounts.models import (
     Employee,
@@ -21,7 +22,7 @@ class Command(BaseCommand):
         parser.add_argument("--org-code", required=False, help="Unique organization slug")
         parser.add_argument("--owner-name", required=True, help="Initial Owner name")
         parser.add_argument("--owner-mobile", required=True, help="Initial Owner mobile number")
-        parser.add_argument("--owner-password", required=True, help="Initial Owner password")
+        parser.add_argument("--owner-password",required=False,help="Initial Owner password (otherwise prompted securely)")
         parser.add_argument("--lat", type=float, required=False, help="Optional initial latitude")
         parser.add_argument("--lng", type=float, required=False, help="Optional initial longitude")
 
@@ -30,7 +31,7 @@ class Command(BaseCommand):
         org_code = (options.get("org_code") or slugify(org_name)).strip()
         owner_name = options["owner_name"].strip()
         owner_mobile = options["owner_mobile"].strip()
-        owner_password = options["owner_password"]
+        owner_password = options.get("owner_password") or getpass("Enter initial Owner password: ")
 
         lat = options.get("lat")
         lng = options.get("lng")
