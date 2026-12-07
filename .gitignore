@@ -17,3 +17,9 @@ mobile/android/local.properties
 *.jks
 *.keystore
 key.properties
+# Flutter generated files
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+
+# Android Gradle cache
+mobile/android/.gradle/

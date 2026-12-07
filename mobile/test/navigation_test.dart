@@ -24,7 +24,9 @@ void main() {
     return auth;
   }
 
-  testWidgets('Owner bottom navigation has Attendance, Employees, and Profile only', (tester) async {
+  testWidgets(
+      'Owner bottom navigation has Attendance, Employees, and Profile only',
+      (tester) async {
     await tester.pumpWidget(
       ChangeNotifierProvider<AuthProvider>.value(
         value: authForRole('OWNER', 'Owner'),
@@ -32,14 +34,33 @@ void main() {
       ),
     );
 
-    expect(find.text('Attendance'), findsOneWidget);
-    expect(find.text('Employees'), findsOneWidget);
-    expect(find.text('Profile'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Attendance'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Employees'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Profile'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Order'), findsNothing);
     expect(find.text('Calculator'), findsNothing);
   });
 
-  testWidgets('Employee bottom navigation has Attendance and Profile only', (tester) async {
+  testWidgets('Employee bottom navigation has Attendance and Profile only',
+      (tester) async {
     await tester.pumpWidget(
       ChangeNotifierProvider<AuthProvider>.value(
         value: authForRole('EMPLOYEE', 'Employee'),
@@ -47,14 +68,28 @@ void main() {
       ),
     );
 
-    expect(find.text('Attendance'), findsOneWidget);
-    expect(find.text('Profile'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Attendance'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Profile'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Employees'), findsNothing);
     expect(find.text('Order'), findsNothing);
     expect(find.text('Calculator'), findsNothing);
   });
 
-  testWidgets('Computer Operator bottom navigation has Attendance and Profile only', (tester) async {
+  testWidgets(
+      'Computer Operator bottom navigation has Attendance and Profile only',
+      (tester) async {
     await tester.pumpWidget(
       ChangeNotifierProvider<AuthProvider>.value(
         value: authForRole('COMPUTER_OPERATOR', 'Computer Operator'),
@@ -62,14 +97,28 @@ void main() {
       ),
     );
 
-    expect(find.text('Attendance'), findsOneWidget);
-    expect(find.text('Profile'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Attendance'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byType(BottomNavigationBar),
+        matching: find.text('Profile'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Employees'), findsNothing);
     expect(find.text('Order'), findsNothing);
     expect(find.text('Calculator'), findsNothing);
   });
 
-  testWidgets('Owner Profile shows View Organization QR Code and no profile picture controls', (tester) async {
+  testWidgets(
+      'Owner Profile shows View Organization QR Code and no profile picture controls',
+      (tester) async {
     await tester.pumpWidget(
       ChangeNotifierProvider<AuthProvider>.value(
         value: authForRole('OWNER', 'Owner'),
@@ -83,7 +132,9 @@ void main() {
     expect(find.text('Add Profile Picture'), findsNothing);
   });
 
-  testWidgets('Staff Profile is read-only and hides Organization QR Code and profile picture controls', (tester) async {
+  testWidgets(
+      'Staff Profile is read-only and hides Organization QR Code and profile picture controls',
+      (tester) async {
     for (final role in [
       ['EMPLOYEE', 'Employee'],
       ['COMPUTER_OPERATOR', 'Computer Operator'],

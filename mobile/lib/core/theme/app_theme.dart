@@ -10,6 +10,7 @@ class AppTheme {
   static const Color danger = Color(0xFFDC2626);
   static const Color textPrimary = Color(0xFF0F172A);
   static const Color textSecondary = Color(0xFF64748B);
+  static const Color border = Color(0xFFCBD5E1);
 
   static ThemeData get lightTheme {
     final colorScheme = ColorScheme.fromSeed(
