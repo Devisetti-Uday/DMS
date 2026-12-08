@@ -1,0 +1,65 @@
+name: DMS Scheduled Attendance Jobs
+
+on:
+  schedule:
+    # Daily at 19:05 UTC = 00:35 IST (processes just-ended IST day cleanly despite GitHub queue jitter)
+    - cron: "5 19 * * *"
+    # Monthly on the 1st at 00:15 UTC = 05:45 IST (executes calendar-month attendance retention)
+    - cron: "15 0 1 * *"
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which scheduled job to run manually"
+        required: true
+        type: choice
+        options:
+          - both
+          - auto_absence
+          - retention
+        default: "retention"
+      dry_run:
+        description: "Run retention in safe --dry-run mode (no deletions)"
+        required: false
+        type: boolean
+        default: true
+
+jobs:
+  run-attendance-jobs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install backend dependencies
+        run: pip install -r backend/requirements.txt
+
+      - name: Run Auto-Absence Job
+        if: >-
+          (github.event_name == 'schedule' && github.event.schedule == '5 19 * * *') ||
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.job == 'both' || github.event.inputs.job == 'auto_absence'))
+        env:
+          SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          TIME_ZONE: Asia/Kolkata
+          ENABLE_IN_PROCESS_SCHEDULER: "False"
+        run: |
+          cd backend
+          python manage.py process_auto_absence
+
+      - name: Run Attendance Retention Job
+        if: >-
+          (github.event_name == 'schedule' && github.event.schedule == '15 0 1 * *') ||
+          (github.event_name == 'workflow_dispatch' && (github.event.inputs.job == 'both' || github.event.inputs.job == 'retention'))
+        env:
+          SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
+          DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          TIME_ZONE: Asia/Kolkata
+          ENABLE_IN_PROCESS_SCHEDULER: "False"
+        run: |
+          cd backend
+          if [ "${{ github.event.inputs.dry_run }}" = "true" ]; then
+            python manage.py purge_attendance_retention --dry-run
+          else
+            python manage.py purge_attendance_retention
+          fi

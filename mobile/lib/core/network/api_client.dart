@@ -26,8 +26,21 @@ class ApiClient {
   String? _token;
   String? _installationUuid;
   final VoidCallback? onUnauthorized;
+  final http.Client? _client;
 
-  ApiClient({this.onUnauthorized});
+  ApiClient({this.onUnauthorized, http.Client? client}) : _client = client;
+
+  Future<http.Response> _send(Future<http.Response> Function(http.Client c) fn) async {
+    if (_client != null) {
+      return fn(_client);
+    }
+    final client = http.Client();
+    try {
+      return await fn(client);
+    } finally {
+      client.close();
+    }
+  }
 
   void setCredentials({String? token, String? installationUuid}) {
     _token = token;
@@ -59,33 +72,33 @@ class ApiClient {
   }
 
   Future<Map<String, dynamic>> get(String path, {Map<String, String>? query}) async {
-    final res = await http.get(_uri(path, query), headers: _headers()).timeout(const Duration(seconds: 25));
+    final res = await _send((c) => c.get(_uri(path, query), headers: _headers())).timeout(const Duration(seconds: 25));
     return _decodeResponse(res);
   }
 
   Future<Map<String, dynamic>> post(String path, [Map<String, dynamic>? body]) async {
-    final res = await http
-        .post(_uri(path), headers: _headers(), body: jsonEncode(body ?? {}))
-        .timeout(const Duration(seconds: 25));
+    final res = await _send(
+      (c) => c.post(_uri(path), headers: _headers(), body: jsonEncode(body ?? {})),
+    ).timeout(const Duration(seconds: 25));
     return _decodeResponse(res);
   }
 
   Future<Map<String, dynamic>> put(String path, Map<String, dynamic> body) async {
-    final res = await http
-        .put(_uri(path), headers: _headers(), body: jsonEncode(body))
-        .timeout(const Duration(seconds: 25));
+    final res = await _send(
+      (c) => c.put(_uri(path), headers: _headers(), body: jsonEncode(body)),
+    ).timeout(const Duration(seconds: 25));
     return _decodeResponse(res);
   }
 
   Future<Map<String, dynamic>> patch(String path, Map<String, dynamic> body) async {
-    final res = await http
-        .patch(_uri(path), headers: _headers(), body: jsonEncode(body))
-        .timeout(const Duration(seconds: 25));
+    final res = await _send(
+      (c) => c.patch(_uri(path), headers: _headers(), body: jsonEncode(body)),
+    ).timeout(const Duration(seconds: 25));
     return _decodeResponse(res);
   }
 
   Future<Map<String, dynamic>> delete(String path) async {
-    final res = await http.delete(_uri(path), headers: _headers()).timeout(const Duration(seconds: 25));
+    final res = await _send((c) => c.delete(_uri(path), headers: _headers())).timeout(const Duration(seconds: 25));
     return _decodeResponse(res);
   }
 

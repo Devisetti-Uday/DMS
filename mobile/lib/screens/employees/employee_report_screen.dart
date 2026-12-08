@@ -199,7 +199,11 @@ class _EmployeeReportScreenState extends State<EmployeeReportScreen> {
                                               DataCell(Text(r.lunchStart)),
                                               DataCell(Text(r.lunchEnd)),
                                               DataCell(Text(r.workEnd)),
-                                              DataCell(Text(r.statusLabel)),
+                                              DataCell(
+                                                Text(
+                                                  r.hasManualEntries ? '${r.statusLabel} (Manual)' : r.statusLabel,
+                                                ),
+                                              ),
                                             ],
                                           ),
                                         )

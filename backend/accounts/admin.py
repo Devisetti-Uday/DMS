@@ -1,5 +1,7 @@
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
+from django.db import transaction
+from django.utils import timezone
 from accounts.models import (
     AuthSession,
     DeviceInstallation,
@@ -27,8 +29,29 @@ class OrganizationQRAdmin(admin.ModelAdmin):
     list_display = ("organization", "version", "qr_token", "updated_at")
 
 
+@admin.action(description="Reset device binding and revoke active sessions")
+def reset_device_binding_action(modeladmin, request, queryset):
+    now = timezone.now()
+    total_sessions = 0
+    total_devices = 0
+    with transaction.atomic():
+        for employee in queryset:
+            total_sessions += AuthSession.objects.filter(employee=employee, is_active=True).update(
+                is_active=False,
+                logged_out_at=now,
+            )
+            deleted_count, _ = DeviceInstallation.objects.filter(employee=employee).delete()
+            total_devices += deleted_count
+    modeladmin.message_user(
+        request,
+        f"Revoked {total_sessions} active session(s) and released {total_devices} device binding(s).",
+        level=messages.SUCCESS,
+    )
+
+
 @admin.register(Employee)
 class EmployeeAdmin(BaseUserAdmin):
+    actions = [reset_device_binding_action]
     list_display = ("id", "name", "mobile_number", "organization", "category", "is_active")
     list_filter = ("organization", "category", "is_active")
     search_fields = ("name", "mobile_number", "username")

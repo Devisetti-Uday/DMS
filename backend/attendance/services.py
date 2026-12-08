@@ -4,9 +4,10 @@ import calendar
 import math
 from datetime import date, datetime, time, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -15,9 +16,20 @@ from attendance.models import (
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
+    ManualAttendanceAudit,
     OrganizationHoliday,
     WorkOutsideRequest,
 )
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+class ConfirmationRequiredError(Exception):
+    """Raised when an Owner action requires explicit user confirmation."""
+
+    def __init__(self, detail: str):
+        super().__init__(detail)
+        self.detail = detail
 
 
 def get_ist_now() -> datetime:
@@ -26,6 +38,25 @@ def get_ist_now() -> datetime:
 
 def get_ist_today() -> date:
     return get_ist_now().date()
+
+
+def get_retention_cutoff_date(today_ist: Optional[date] = None) -> date:
+    """
+    Calendar-month retention cutoff (exclusive):
+    - On May 1 -> Feb 1 (deletes Jan)
+    - On June 1 -> Mar 1 (deletes Feb)
+    - On July 1 -> Apr 1 (deletes Mar)
+    """
+    d = today_ist or get_ist_today()
+    total_months = d.year * 12 + (d.month - 1) - 3
+    cutoff_year, cutoff_month_zero = divmod(total_months, 12)
+    return date(cutoff_year, cutoff_month_zero + 1, 1)
+
+
+def format_ist_24h(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    return timezone.localtime(dt).strftime("%H:%M")
 
 
 def format_ist_time(dt: Optional[datetime]) -> str:
@@ -221,7 +252,10 @@ def process_auto_absence(target_date: Optional[date] = None, now_ist: Optional[d
             ).values_list("employee_id", flat=True)
         )
 
-        employees = Employee.objects.filter(organization=org, is_active=True)
+        employees = (
+            Employee.objects.filter(organization=org, is_active=True)
+            .exclude(category=Employee.CategoryChoices.OWNER)
+        )
         to_create = []
         for emp in employees:
             emp_created_date = timezone.localtime(emp.created_at).date()
@@ -268,6 +302,48 @@ def get_day_events_dict(records) -> dict:
         if key:
             timings[key] = format_ist_time(rec.recorded_at)
     return timings
+
+
+def get_day_timing_sources_dict(records) -> dict:
+    sources = {
+        "work_start": None,
+        "lunch_start": None,
+        "lunch_end": None,
+        "work_end": None,
+    }
+    key_map = {
+        AttendanceEventType.WORK_START: "work_start",
+        AttendanceEventType.LUNCH_START: "lunch_start",
+        AttendanceEventType.LUNCH_END: "lunch_end",
+        AttendanceEventType.WORK_END: "work_end",
+    }
+    for rec in records:
+        key = key_map.get(rec.event_type)
+        if key:
+            sources[key] = rec.source
+    return sources
+
+
+def build_timings_snapshot(records_by_event: dict[str, AttendanceRecord]) -> dict:
+    event_keys = [
+        ("work_start", AttendanceEventType.WORK_START),
+        ("lunch_start", AttendanceEventType.LUNCH_START),
+        ("lunch_end", AttendanceEventType.LUNCH_END),
+        ("work_end", AttendanceEventType.WORK_END),
+    ]
+    snapshot = {}
+    for key, ev in event_keys:
+        rec = records_by_event.get(ev)
+        if rec:
+            snapshot[key] = {
+                "time_24h": format_ist_24h(rec.recorded_at),
+                "time_display": format_ist_time(rec.recorded_at),
+                "source": rec.source,
+                "source_label": rec.get_source_display(),
+            }
+        else:
+            snapshot[key] = None
+    return snapshot
 
 
 def get_monthly_attendance_summary(employee: Employee, year: int, month: int) -> dict:
@@ -319,15 +395,18 @@ def get_monthly_attendance_summary(employee: Employee, year: int, month: int) ->
     for d in all_dates:
         day_records = records_by_date.get(d, [])
         timings = get_day_events_dict(day_records)
+        timing_sources = get_day_timing_sources_dict(day_records)
+        st = statuses_by_date.get(d)
 
         if d in holiday_map:
             day_status = "HOLIDAY"
             day_status_label = f"Holiday ({holiday_map[d]})" if holiday_map[d] else "Holiday"
+            status_source = None
         else:
-            st = statuses_by_date.get(d)
             has_work_start = any(r.event_type == AttendanceEventType.WORK_START for r in day_records)
 
             if st is not None:
+                status_source = st.source
                 if st.status == AttendanceDailyStatus.StatusChoices.FULL_ABSENT:
                     total_absent += 1.0
                     day_status = "FULL_ABSENT"
@@ -342,13 +421,20 @@ def get_monthly_attendance_summary(employee: Employee, year: int, month: int) ->
                     day_status = "PRESENT"
                     day_status_label = "Present"
             elif has_work_start:
+                status_source = "AUTO_EVENT"
                 total_present += 1.0
                 day_status = "PRESENT"
                 day_status_label = "Present"
             else:
+                status_source = None
                 # Only lunch or unexpected record without work start (should not happen via API)
                 day_status = "NONE"
                 day_status_label = "-"
+
+        has_manual = (
+            any(s == AttendanceRecord.SourceChoices.MANUAL_OWNER for s in timing_sources.values())
+            or status_source == AttendanceDailyStatus.SourceChoices.MANUAL_OWNER
+        )
 
         history.append(
             {
@@ -357,8 +443,11 @@ def get_monthly_attendance_summary(employee: Employee, year: int, month: int) ->
                 "lunch_start": timings["lunch_start"] or "-",
                 "lunch_end": timings["lunch_end"] or "-",
                 "work_end": timings["work_end"] or "-",
+                "timing_sources": timing_sources,
                 "status": day_status,
                 "status_label": day_status_label,
+                "status_source": status_source,
+                "has_manual_entries": has_manual,
             }
         )
 
@@ -374,36 +463,326 @@ def get_monthly_attendance_summary(employee: Employee, year: int, month: int) ->
     }
 
 
-def purge_expired_attendance(now_ist: Optional[datetime] = None) -> dict:
+def apply_manual_attendance_entry(
+    *,
+    owner: Employee,
+    employee: Employee,
+    target_date: date,
+    attendance_status: str,
+    timings_input: Optional[dict[str, Optional[time]]] = None,
+    confirm: bool = False,
+    notes: str = "",
+) -> dict:
     """
-    Deletes attendance data using the fixed calendar-month retention rule:
+    Validates and saves Owner manual attendance timings/status for a current or historical date.
+    Preserves QR/Work Outside records, prevents future/out-of-retention edits, and creates an audit trail.
+    """
+    if employee.is_owner:
+        raise serializers.ValidationError("Owner accounts are excluded from employee attendance.")
+
+    if employee.organization_id != owner.organization_id:
+        raise serializers.ValidationError("Employee does not belong to your organization.")
+
+    today_ist = get_ist_today()
+    if target_date > today_ist:
+        raise serializers.ValidationError("Attendance cannot be recorded for future dates.")
+
+    cutoff_date = get_retention_cutoff_date(today_ist)
+    if target_date < cutoff_date:
+        raise serializers.ValidationError(
+            f"Selected date ({target_date.isoformat()}) is outside the attendance retention window "
+            f"(earliest allowed date: {cutoff_date.isoformat()})."
+        )
+
+    if OrganizationHoliday.objects.filter(
+        organization=owner.organization, holiday_date=target_date
+    ).exists():
+        raise serializers.ValidationError(
+            "Selected date is an organization holiday and cannot be marked."
+        )
+
+    timings_input = timings_input or {}
+    event_map = {
+        "work_start": AttendanceEventType.WORK_START,
+        "lunch_start": AttendanceEventType.LUNCH_START,
+        "lunch_end": AttendanceEventType.LUNCH_END,
+        "work_end": AttendanceEventType.WORK_END,
+    }
+    protected_sources = {
+        AttendanceRecord.SourceChoices.QR,
+        AttendanceRecord.SourceChoices.WORK_OUTSIDE,
+    }
+
+    with transaction.atomic():
+        Employee.objects.select_for_update().get(pk=employee.pk)
+
+        existing_records = {
+            r.event_type: r
+            for r in AttendanceRecord.objects.filter(employee=employee, attendance_date=target_date)
+        }
+        existing_status_obj = AttendanceDailyStatus.objects.filter(
+            employee=employee, attendance_date=target_date
+        ).first()
+
+        previous_timings = build_timings_snapshot(existing_records)
+        if existing_status_obj is not None:
+            previous_status = existing_status_obj.status
+        elif AttendanceEventType.WORK_START in existing_records:
+            previous_status = AttendanceDailyStatus.StatusChoices.PRESENT
+        else:
+            previous_status = "NOT_MARKED"
+
+        target_db_status = (
+            AttendanceDailyStatus.StatusChoices.PRESENT
+            if attendance_status == "NORMAL"
+            else attendance_status
+        )
+
+        # Require confirmation for FULL_ABSENT, HALF_DAY, or changing an existing status
+        status_changed = (
+            existing_status_obj is not None and existing_status_obj.status != target_db_status
+        )
+        if attendance_status == AttendanceDailyStatus.StatusChoices.FULL_ABSENT:
+            if not confirm:
+                if existing_records:
+                    raise ConfirmationRequiredError(
+                        "Marking Full-Day Absent will clear active work timings for this date "
+                        "(previous timings remain preserved in the audit log). Confirm to continue."
+                    )
+                raise ConfirmationRequiredError(
+                    "Please confirm marking this employee as Full-Day Absent."
+                )
+        elif attendance_status == AttendanceDailyStatus.StatusChoices.HALF_DAY:
+            if not confirm:
+                raise ConfirmationRequiredError(
+                    "Please confirm marking this employee as Half-Day Absent (0.5 present / 0.5 absent)."
+                )
+        elif status_changed and not confirm:
+            raise ConfirmationRequiredError(
+                f"Attendance status is currently {existing_status_obj.get_status_display()}. "
+                "Please confirm changing the status."
+            )
+
+        if attendance_status == AttendanceDailyStatus.StatusChoices.FULL_ABSENT:
+            if any(v is not None for v in timings_input.values()):
+                raise serializers.ValidationError(
+                    "Work timings cannot remain active when marking Full-Day Absent."
+                )
+            AttendanceRecord.objects.filter(employee=employee, attendance_date=target_date).delete()
+            daily_status, _ = AttendanceDailyStatus.objects.update_or_create(
+                employee=employee,
+                attendance_date=target_date,
+                defaults={
+                    "organization": owner.organization,
+                    "status": AttendanceDailyStatus.StatusChoices.FULL_ABSENT,
+                    "source": AttendanceDailyStatus.SourceChoices.MANUAL_OWNER,
+                    "marked_by": owner,
+                },
+            )
+            audit = ManualAttendanceAudit.objects.create(
+                organization=owner.organization,
+                employee=employee,
+                attendance_date=target_date,
+                modified_by=owner,
+                operation_type=ManualAttendanceAudit.OperationChoices.FULL_ABSENT,
+                previous_status=previous_status,
+                new_status=daily_status.status,
+                previous_timings=previous_timings,
+                new_timings=build_timings_snapshot({}),
+                notes=notes.strip(),
+            )
+            return {"daily_status": daily_status, "audit": audit, "records": {}}
+
+        # NORMAL or HALF_DAY: merge protected QR/Work Outside records with manual entries
+        effective_times: dict[str, Optional[time]] = {}
+        for key, ev_type in event_map.items():
+            existing_rec = existing_records.get(ev_type)
+            if existing_rec and existing_rec.source in protected_sources:
+                existing_t = timezone.localtime(existing_rec.recorded_at).time().replace(
+                    second=0, microsecond=0
+                )
+                if key in timings_input:
+                    submitted_t = timings_input[key]
+                    if submitted_t is None:
+                        raise serializers.ValidationError(
+                            f"Cannot delete {existing_rec.get_source_display()}-verified "
+                            f"{existing_rec.get_event_type_display()}."
+                        )
+                    if submitted_t != existing_t:
+                        raise serializers.ValidationError(
+                            f"Cannot overwrite {existing_rec.get_source_display()}-verified "
+                            f"{existing_rec.get_event_type_display()} ({existing_t.strftime('%H:%M')}). "
+                            "Only missing or manually recorded timings can be edited."
+                        )
+                effective_times[key] = existing_t
+            else:
+                if key in timings_input:
+                    effective_times[key] = timings_input[key]
+                elif existing_rec is not None:
+                    effective_times[key] = timezone.localtime(existing_rec.recorded_at).time().replace(
+                        second=0, microsecond=0
+                    )
+                else:
+                    effective_times[key] = None
+
+        ws = effective_times["work_start"]
+        ls = effective_times["lunch_start"]
+        le = effective_times["lunch_end"]
+        we = effective_times["work_end"]
+
+        if we is not None and ws is None:
+            raise serializers.ValidationError("Work End cannot be recorded before Work Start.")
+        if ls is not None and ws is None:
+            raise serializers.ValidationError("Work Start must be recorded before Lunch Start.")
+        if le is not None and ls is None:
+            raise serializers.ValidationError("Lunch End cannot be recorded before Lunch Start.")
+        if ws is not None and we is not None and we < ws:
+            raise serializers.ValidationError("Work End cannot be earlier than Work Start.")
+        if ls is not None and le is not None and le < ls:
+            raise serializers.ValidationError("Lunch End cannot be earlier than Lunch Start.")
+        if ws is not None and ls is not None and ls < ws:
+            raise serializers.ValidationError("Lunch Start cannot be earlier than Work Start.")
+        if le is not None and we is not None and we < le:
+            raise serializers.ValidationError("Work End cannot be earlier than Lunch End.")
+
+        if attendance_status == "NORMAL" and ws is None:
+            raise serializers.ValidationError(
+                "Enter at least Work Start for Normal Attendance, or choose Full-Day Absent / Half-Day Absent."
+            )
+
+        # Persist manual record updates without disturbing QR / WORK_OUTSIDE records
+        for key, ev_type in event_map.items():
+            existing_rec = existing_records.get(ev_type)
+            if existing_rec and existing_rec.source in protected_sources:
+                continue
+
+            desired_t = effective_times[key]
+            if desired_t is None:
+                if existing_rec is not None:
+                    existing_rec.delete()
+            else:
+                recorded_dt = datetime.combine(target_date, desired_t, tzinfo=IST)
+                if existing_rec is not None:
+                    existing_rec.recorded_at = recorded_dt
+                    existing_rec.source = AttendanceRecord.SourceChoices.MANUAL_OWNER
+                    existing_rec.save(update_fields=["recorded_at", "source"])
+                else:
+                    AttendanceRecord.objects.create(
+                        organization=owner.organization,
+                        employee=employee,
+                        attendance_date=target_date,
+                        event_type=ev_type,
+                        source=AttendanceRecord.SourceChoices.MANUAL_OWNER,
+                        recorded_at=recorded_dt,
+                    )
+
+        if attendance_status == AttendanceDailyStatus.StatusChoices.HALF_DAY:
+            daily_status, _ = AttendanceDailyStatus.objects.update_or_create(
+                employee=employee,
+                attendance_date=target_date,
+                defaults={
+                    "organization": owner.organization,
+                    "status": AttendanceDailyStatus.StatusChoices.HALF_DAY,
+                    "source": AttendanceDailyStatus.SourceChoices.MANUAL_OWNER,
+                    "marked_by": owner,
+                },
+            )
+            op_type = ManualAttendanceAudit.OperationChoices.HALF_DAY
+        else:
+            # NORMAL attendance -> PRESENT (preserve AUTO_EVENT source if already PRESENT from QR)
+            if (
+                existing_status_obj is not None
+                and existing_status_obj.status == AttendanceDailyStatus.StatusChoices.PRESENT
+                and existing_status_obj.source == AttendanceDailyStatus.SourceChoices.AUTO_EVENT
+            ):
+                daily_status = existing_status_obj
+            else:
+                daily_status, _ = AttendanceDailyStatus.objects.update_or_create(
+                    employee=employee,
+                    attendance_date=target_date,
+                    defaults={
+                        "organization": owner.organization,
+                        "status": AttendanceDailyStatus.StatusChoices.PRESENT,
+                        "source": AttendanceDailyStatus.SourceChoices.MANUAL_OWNER,
+                        "marked_by": owner,
+                    },
+                )
+            op_type = ManualAttendanceAudit.OperationChoices.MANUAL_TIMING
+
+        updated_records = {
+            r.event_type: r
+            for r in AttendanceRecord.objects.filter(employee=employee, attendance_date=target_date)
+        }
+        audit = ManualAttendanceAudit.objects.create(
+            organization=owner.organization,
+            employee=employee,
+            attendance_date=target_date,
+            modified_by=owner,
+            operation_type=op_type,
+            previous_status=previous_status,
+            new_status=daily_status.status,
+            previous_timings=previous_timings,
+            new_timings=build_timings_snapshot(updated_records),
+            notes=notes.strip(),
+        )
+        return {"daily_status": daily_status, "audit": audit, "records": updated_records}
+
+
+def purge_expired_attendance(now_ist: Optional[datetime] = None, dry_run: bool = False) -> dict:
+    """
+    Deletes (or previews via dry_run=True) expired attendance data using the calendar-month rule:
     - January records deleted on May 1 (cutoff < Feb 1)
     - February records deleted on June 1 (cutoff < Mar 1)
     - March records deleted on July 1 (cutoff < Apr 1)
-    Continues the same 4-calendar-month pattern year-round (never a rolling 90-day cutoff).
+    Continues the same calendar-month pattern year-round (never a rolling 90-day cutoff).
+    Accounts for AttendanceRecord, AttendanceDailyStatus, WorkOutsideRequest, and ManualAttendanceAudit.
+    Never touches Organization, Employee, AuthSession, DeviceInstallation, or OrganizationHoliday.
     """
     current_ist = now_ist or get_ist_now()
     today_ist = current_ist.date()
+    cutoff_exclusive_date = get_retention_cutoff_date(today_ist)
 
-    total_months = today_ist.year * 12 + (today_ist.month - 1) - 3
-    cutoff_year, cutoff_month_zero = divmod(total_months, 12)
-    cutoff_exclusive_date = date(cutoff_year, cutoff_month_zero + 1, 1)
+    rec_qs = AttendanceRecord.objects.filter(attendance_date__lt=cutoff_exclusive_date)
+    status_qs = AttendanceDailyStatus.objects.filter(attendance_date__lt=cutoff_exclusive_date)
+    wo_qs = WorkOutsideRequest.objects.filter(attendance_date__lt=cutoff_exclusive_date)
+    has_audit_table = ManualAttendanceAudit._meta.db_table in connection.introspection.table_names()
+    audit_qs = (
+        ManualAttendanceAudit.objects.filter(attendance_date__lt=cutoff_exclusive_date)
+        if has_audit_table
+        else ManualAttendanceAudit.objects.none()
+    )
 
-    with transaction.atomic():
-        deleted_records, _ = AttendanceRecord.objects.filter(
-            attendance_date__lt=cutoff_exclusive_date
-        ).delete()
-        deleted_statuses, _ = AttendanceDailyStatus.objects.filter(
-            attendance_date__lt=cutoff_exclusive_date
-        ).delete()
-        deleted_work_outside, _ = WorkOutsideRequest.objects.filter(
-            attendance_date__lt=cutoff_exclusive_date
-        ).delete()
+    month_dates = set()
+    for qs in (rec_qs, status_qs, wo_qs, audit_qs):
+        for dt in qs.dates("attendance_date", "month"):
+            month_dates.add(dt.strftime("%Y-%m"))
+    affected_months = sorted(month_dates)
+
+    rec_count = rec_qs.count()
+    status_count = status_qs.count()
+    wo_count = wo_qs.count()
+    audit_count = audit_qs.count()
+
+    if not dry_run:
+        with transaction.atomic():
+            rec_qs.delete()
+            status_qs.delete()
+            wo_qs.delete()
+            if has_audit_table:
+                audit_qs.delete()
 
     return {
+        "dry_run": dry_run,
         "evaluated_date": today_ist.isoformat(),
         "cutoff_exclusive_date": cutoff_exclusive_date.isoformat(),
-        "deleted_records": deleted_records,
-        "deleted_daily_statuses": deleted_statuses,
-        "deleted_work_outside_requests": deleted_work_outside,
+        "affected_months": affected_months,
+        "deleted_records": 0 if dry_run else rec_count,
+        "deleted_daily_statuses": 0 if dry_run else status_count,
+        "deleted_work_outside_requests": 0 if dry_run else wo_count,
+        "deleted_manual_audits": 0 if dry_run else audit_count,
+        "would_delete_records": rec_count,
+        "would_delete_daily_statuses": status_count,
+        "would_delete_work_outside_requests": wo_count,
+        "would_delete_manual_audits": audit_count,
+        "total_affected_records": rec_count + status_count + wo_count + audit_count,
     }

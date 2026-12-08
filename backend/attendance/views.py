@@ -14,12 +14,15 @@ from attendance.models import (
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
+    ManualAttendanceAudit,
     OrganizationHoliday,
     WorkOutsideRequest,
 )
 from attendance.serializers import (
     LocationCheckSerializer,
     ManualAbsenceSerializer,
+    ManualAttendanceAuditSerializer,
+    ManualAttendanceEntrySerializer,
     OrganizationHolidayCreateSerializer,
     OrganizationHolidaySerializer,
     QRSubmitSerializer,
@@ -28,10 +31,15 @@ from attendance.serializers import (
     WorkOutsideRequestSerializer,
 )
 from attendance.services import (
+    ConfirmationRequiredError,
+    apply_manual_attendance_entry,
+    build_timings_snapshot,
     get_day_events_dict,
+    get_day_timing_sources_dict,
     get_eligible_events,
     get_ist_today,
     get_monthly_attendance_summary,
+    get_retention_cutoff_date,
     record_official_attendance_event,
     validate_event_eligibility,
     validate_org_location_distance,
@@ -289,16 +297,33 @@ class OwnerMonitoringOverviewView(APIView):
 
         org = request.user.organization
         holiday = OrganizationHoliday.objects.filter(organization=org, holiday_date=target_date).first()
-        pending_count = WorkOutsideRequest.objects.filter(
-            organization=org,
-            status=WorkOutsideRequest.StatusChoices.PENDING,
-        ).count()
+        pending_count = (
+            WorkOutsideRequest.objects.filter(
+                organization=org,
+                status=WorkOutsideRequest.StatusChoices.PENDING,
+            )
+            .exclude(employee__category=Employee.CategoryChoices.OWNER)
+            .count()
+        )
 
-        employees = Employee.objects.filter(organization=org, is_active=True).order_by("name")
-        records = AttendanceRecord.objects.filter(organization=org, attendance_date=target_date).order_by("recorded_at")
+        employees = (
+            Employee.objects.filter(organization=org, is_active=True)
+            .exclude(category=Employee.CategoryChoices.OWNER)
+            .order_by("name")
+        )
+        emp_ids = [e.id for e in employees]
+        records = AttendanceRecord.objects.filter(
+            organization=org,
+            attendance_date=target_date,
+            employee_id__in=emp_ids,
+        ).order_by("recorded_at")
         statuses = {
             st.employee_id: st
-            for st in AttendanceDailyStatus.objects.filter(organization=org, attendance_date=target_date)
+            for st in AttendanceDailyStatus.objects.filter(
+                organization=org,
+                attendance_date=target_date,
+                employee_id__in=emp_ids,
+            )
         }
 
         records_by_emp: dict[int, list[AttendanceRecord]] = {}
@@ -306,23 +331,46 @@ class OwnerMonitoringOverviewView(APIView):
             records_by_emp.setdefault(r.employee_id, []).append(r)
 
         rows = []
+        present_count = 0
+        half_day_count = 0
+        absent_count = 0
+        not_recorded_count = 0
+
         for emp in employees:
             emp_recs = records_by_emp.get(emp.id, [])
             timings = get_day_events_dict(emp_recs)
+            timing_sources = get_day_timing_sources_dict(emp_recs)
             st = statuses.get(emp.id)
 
             if holiday:
                 status_code = "HOLIDAY"
                 status_label = "Holiday"
+                status_source = None
             elif st:
                 status_code = st.status
                 status_label = st.get_status_display()
+                status_source = st.source
+                if st.status == AttendanceDailyStatus.StatusChoices.PRESENT:
+                    present_count += 1
+                elif st.status == AttendanceDailyStatus.StatusChoices.HALF_DAY:
+                    half_day_count += 1
+                elif st.status == AttendanceDailyStatus.StatusChoices.FULL_ABSENT:
+                    absent_count += 1
             elif any(r.event_type == AttendanceEventType.WORK_START for r in emp_recs):
                 status_code = "PRESENT"
                 status_label = "Present"
+                status_source = "AUTO_EVENT"
+                present_count += 1
             else:
                 status_code = "NOT_MARKED"
                 status_label = "Not Recorded"
+                status_source = None
+                not_recorded_count += 1
+
+            has_manual = (
+                any(s == AttendanceRecord.SourceChoices.MANUAL_OWNER for s in timing_sources.values())
+                or status_source == AttendanceDailyStatus.SourceChoices.MANUAL_OWNER
+            )
 
             rows.append(
                 {
@@ -334,8 +382,11 @@ class OwnerMonitoringOverviewView(APIView):
                     "lunch_start": timings["lunch_start"] or "-",
                     "lunch_end": timings["lunch_end"] or "-",
                     "work_end": timings["work_end"] or "-",
+                    "timing_sources": timing_sources,
                     "status": status_code,
                     "status_label": status_label,
+                    "status_source": status_source,
+                    "has_manual_entries": has_manual,
                 }
             )
 
@@ -345,26 +396,41 @@ class OwnerMonitoringOverviewView(APIView):
                 "is_holiday": holiday is not None,
                 "holiday_title": holiday.title if holiday else None,
                 "pending_requests_count": pending_count,
+                "summary": {
+                    "total_employees": len(rows),
+                    "present_count": present_count,
+                    "half_day_count": half_day_count,
+                    "absent_count": absent_count,
+                    "not_recorded_count": not_recorded_count,
+                },
                 "employees": rows,
             }
         )
 
 
 class OwnerWorkOutsideRequestListView(APIView):
-    """Owner-only listing of Work Outside requests."""
+    """Owner-only listing of Work Outside requests (excludes Owner accounts)."""
 
     permission_classes = [IsOwner]
 
     def get(self, request):
         status_filter = request.query_params.get("status", "PENDING").strip().upper()
-        qs = WorkOutsideRequest.objects.filter(organization=request.user.organization).select_related("employee")
+        qs = (
+            WorkOutsideRequest.objects.filter(organization=request.user.organization)
+            .exclude(employee__category=Employee.CategoryChoices.OWNER)
+            .select_related("employee")
+        )
         if status_filter in WorkOutsideRequest.StatusChoices.values:
             qs = qs.filter(status=status_filter)
         qs = qs.order_by("-requested_at")
-        pending_count = WorkOutsideRequest.objects.filter(
-            organization=request.user.organization,
-            status=WorkOutsideRequest.StatusChoices.PENDING,
-        ).count()
+        pending_count = (
+            WorkOutsideRequest.objects.filter(
+                organization=request.user.organization,
+                status=WorkOutsideRequest.StatusChoices.PENDING,
+            )
+            .exclude(employee__category=Employee.CategoryChoices.OWNER)
+            .count()
+        )
         return Response(
             {
                 "pending_count": pending_count,
@@ -426,7 +492,7 @@ class OwnerWorkOutsideDecisionView(APIView):
 
 
 class OwnerManualAbsenceView(APIView):
-    """Owner-only manual marking of Full Day Absent or Half Day Absent."""
+    """Owner-only manual marking of Full Day Absent or Half Day Absent (with audit trail)."""
 
     permission_classes = [IsOwner]
 
@@ -442,24 +508,15 @@ class OwnerManualAbsenceView(APIView):
         )
         target_date = data.get("date") or get_ist_today()
 
-        if OrganizationHoliday.objects.filter(
-            organization=request.user.organization, holiday_date=target_date
-        ).exists():
-            return Response(
-                {"detail": "Selected date is an organization holiday and cannot be marked absent."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        daily_status, _ = AttendanceDailyStatus.objects.update_or_create(
+        result = apply_manual_attendance_entry(
+            owner=request.user,
             employee=employee,
-            attendance_date=target_date,
-            defaults={
-                "organization": request.user.organization,
-                "status": data["status"],
-                "source": AttendanceDailyStatus.SourceChoices.MANUAL_OWNER,
-                "marked_by": request.user,
-            },
+            target_date=target_date,
+            attendance_status=data["status"],
+            timings_input={},
+            confirm=True,
         )
+        daily_status = result["daily_status"]
         return Response(
             {
                 "detail": f"{employee.name} marked as {daily_status.get_status_display()} for {target_date}.",
@@ -467,6 +524,148 @@ class OwnerManualAbsenceView(APIView):
                 "date": target_date.isoformat(),
                 "status": daily_status.status,
                 "status_label": daily_status.get_status_display(),
+            }
+        )
+
+
+class OwnerEmployeeDayDetailView(APIView):
+    """Owner-only inspection of an employee's attendance timings, status, and audit history for a date."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        emp_id_raw = request.query_params.get("employee_id", "").strip()
+        if not emp_id_raw.isdigit():
+            return Response({"detail": "Valid employee_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        employee = get_object_or_404(
+            Employee,
+            pk=int(emp_id_raw),
+            organization=request.user.organization,
+        )
+        if employee.is_owner:
+            return Response(
+                {"detail": "Owner accounts are excluded from employee attendance."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        date_str = request.query_params.get("date", "").strip()
+        if date_str:
+            try:
+                target_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+            except ValueError:
+                return Response({"detail": "Invalid date format. Use YYYY-MM-DD."}, status=status.HTTP_400_BAD_REQUEST)
+        else:
+            target_date = get_ist_today()
+
+        today_ist = get_ist_today()
+        cutoff_date = get_retention_cutoff_date(today_ist)
+        holiday = OrganizationHoliday.objects.filter(
+            organization=request.user.organization, holiday_date=target_date
+        ).first()
+        records_by_event = {
+            r.event_type: r
+            for r in AttendanceRecord.objects.filter(employee=employee, attendance_date=target_date)
+        }
+        daily_status = AttendanceDailyStatus.objects.filter(
+            employee=employee, attendance_date=target_date
+        ).first()
+
+        if daily_status is not None:
+            if daily_status.status == AttendanceDailyStatus.StatusChoices.PRESENT:
+                selected_status = "NORMAL"
+            else:
+                selected_status = daily_status.status
+            daily_status_code = daily_status.status
+            daily_status_display = daily_status.get_status_display()
+            daily_status_source = daily_status.source
+        elif AttendanceEventType.WORK_START in records_by_event:
+            selected_status = "NORMAL"
+            daily_status_code = "PRESENT"
+            daily_status_display = "Present"
+            daily_status_source = "AUTO_EVENT"
+        else:
+            selected_status = "NORMAL"
+            daily_status_code = "NOT_MARKED"
+            daily_status_display = "Not Recorded"
+            daily_status_source = None
+
+        audits = ManualAttendanceAudit.objects.filter(
+            employee=employee, attendance_date=target_date
+        ).select_related("modified_by")
+
+        return Response(
+            {
+                "employee": {
+                    "id": employee.id,
+                    "name": employee.name,
+                    "category": employee.category,
+                    "category_display": employee.get_category_display(),
+                },
+                "date": target_date.isoformat(),
+                "today_ist": today_ist.isoformat(),
+                "retention_earliest_date": cutoff_date.isoformat(),
+                "within_retention_window": cutoff_date <= target_date <= today_ist,
+                "is_future": target_date > today_ist,
+                "is_holiday": holiday is not None,
+                "holiday_title": holiday.title if holiday else None,
+                "timings": build_timings_snapshot(records_by_event),
+                "attendance_status": selected_status,
+                "daily_status": daily_status_code,
+                "daily_status_display": daily_status_display,
+                "daily_status_source": daily_status_source,
+                "audit_history": ManualAttendanceAuditSerializer(audits, many=True).data,
+            }
+        )
+
+
+class OwnerManualEntryView(APIView):
+    """Owner-only manual creation/modification of current or historical employee attendance + audit trail."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        serializer = ManualAttendanceEntrySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        employee = get_object_or_404(
+            Employee,
+            pk=data["employee_id"],
+            organization=request.user.organization,
+        )
+
+        timings_input = {}
+        for field in ("work_start", "lunch_start", "lunch_end", "work_end"):
+            if field in serializer.initial_data:
+                timings_input[field] = data.get(field)
+
+        try:
+            result = apply_manual_attendance_entry(
+                owner=request.user,
+                employee=employee,
+                target_date=data["date"],
+                attendance_status=data["attendance_status"],
+                timings_input=timings_input,
+                confirm=data.get("confirm", False),
+                notes=data.get("notes", ""),
+            )
+        except ConfirmationRequiredError as exc:
+            return Response(
+                {"detail": exc.detail, "code": "CONFIRMATION_REQUIRED"},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        daily_status = result["daily_status"]
+        audit = result["audit"]
+        return Response(
+            {
+                "detail": f"Attendance saved for {employee.name} on {data['date'].isoformat()}.",
+                "date": data["date"].isoformat(),
+                "daily_status": daily_status.status,
+                "daily_status_display": daily_status.get_status_display(),
+                "timings": build_timings_snapshot(result["records"]),
+                "audit": ManualAttendanceAuditSerializer(audit).data,
             }
         )
 
@@ -482,6 +681,11 @@ class OwnerEmployeeMonthlyReportView(APIView):
             pk=employee_id,
             organization=request.user.organization,
         )
+        if employee.is_owner:
+            return Response(
+                {"detail": "Owner accounts are excluded from employee attendance reports."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         today_ist = get_ist_today()
         try:
             year = int(request.query_params.get("year", today_ist.year))

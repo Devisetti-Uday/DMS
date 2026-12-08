@@ -2,6 +2,7 @@ from django.contrib import admin
 from attendance.models import (
     AttendanceDailyStatus,
     AttendanceRecord,
+    ManualAttendanceAudit,
     OrganizationHoliday,
     WorkOutsideRequest,
 )
@@ -29,3 +30,9 @@ class WorkOutsideRequestAdmin(admin.ModelAdmin):
 class OrganizationHolidayAdmin(admin.ModelAdmin):
     list_display = ("organization", "holiday_date", "title", "created_by")
     list_filter = ("organization", "holiday_date")
+
+
+@admin.register(ManualAttendanceAudit)
+class ManualAttendanceAuditAdmin(admin.ModelAdmin):
+    list_display = ("employee", "organization", "attendance_date", "operation_type", "previous_status", "new_status", "modified_by", "modified_at")
+    list_filter = ("organization", "operation_type", "attendance_date")

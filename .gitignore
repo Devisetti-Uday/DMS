@@ -23,3 +23,8 @@ mobile/.flutter-plugins-dependencies
 
 # Android Gradle cache
 mobile/android/.gradle/
+
+# Android release signing credentials
+mobile/android/key.properties
+mobile/android/app/*.jks
+mobile/android/app/*.keystore

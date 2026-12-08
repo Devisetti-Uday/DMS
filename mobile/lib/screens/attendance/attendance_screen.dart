@@ -7,6 +7,7 @@ import '../../models/models.dart';
 import '../../providers/auth_provider.dart';
 import '../../widgets/org_app_bar.dart';
 import '../profile/org_qr_screen.dart';
+import 'manual_attendance_screen.dart';
 import 'qr_scanner_screen.dart';
 
 class AttendanceScreen extends StatefulWidget {
@@ -367,7 +368,45 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
     }
   }
 
+  Future<void> _openManualAttendance({int? employeeId}) async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ManualAttendanceScreen(
+          initialEmployeeId: employeeId,
+          initialDate: _monitoringDate.isNotEmpty ? _monitoringDate : null,
+        ),
+      ),
+    );
+    if (mounted) {
+      _loadOwnerMonitoring(date: _monitoringDate);
+    }
+  }
+
   Future<void> _markManualAbsence(MonitoringEmployeeRow row, String statusCode) async {
+    final label = statusCode == 'FULL_ABSENT' ? 'Full-Day Absent' : 'Half-Day Absent';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Confirm $label'),
+        content: Text(
+          statusCode == 'FULL_ABSENT'
+              ? 'Mark ${row.employeeName} as Full-Day Absent for $_monitoringDate? '
+                  'Any active timings for this date will be cleared and saved in the audit log.'
+              : 'Mark ${row.employeeName} as Half-Day Absent (0.5 present / 0.5 absent) for $_monitoringDate?',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(minimumSize: const Size(110, 40)),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Confirm'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
     try {
       final res = await context.read<AuthProvider>().api.post('/attendance/monitoring/manual-status/', {
         'employee_id': row.employeeId,
@@ -548,6 +587,17 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                           onTap: _openPendingRequestsSheet,
                         ),
                       ),
+                      const SizedBox(height: 8),
+                      Card(
+                        color: const Color(0xFFEFF6FF),
+                        child: ListTile(
+                          leading: const Icon(Icons.edit_calendar, color: AppTheme.primary),
+                          title: const Text('Manual Attendance Entry', style: TextStyle(fontWeight: FontWeight.w700)),
+                          subtitle: const Text('Record or edit current & historical employee timings/status'),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => _openManualAttendance(),
+                        ),
+                      ),
                       const SizedBox(height: 10),
                       Row(
                         children: [
@@ -592,54 +642,92 @@ class _AttendanceScreenState extends State<AttendanceScreen> {
                       ..._monitoringRows.map(
                         (row) => Card(
                           margin: const EdgeInsets.only(bottom: 8),
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Column(
-                                        crossAxisAlignment: CrossAxisAlignment.start,
-                                        children: [
-                                          Text(
-                                            row.employeeName,
-                                            style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => _openManualAttendance(employeeId: row.employeeId),
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Flexible(
+                                                  child: Text(
+                                                    row.employeeName,
+                                                    style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
+                                                  ),
+                                                ),
+                                                if (row.hasManualEntries) ...[
+                                                  const SizedBox(width: 6),
+                                                  Container(
+                                                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                                    decoration: BoxDecoration(
+                                                      color: AppTheme.primary.withValues(alpha: 0.12),
+                                                      borderRadius: BorderRadius.circular(6),
+                                                    ),
+                                                    child: const Text(
+                                                      'Manual',
+                                                      style: TextStyle(
+                                                        fontSize: 10,
+                                                        fontWeight: FontWeight.w700,
+                                                        color: AppTheme.primary,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ],
+                                            ),
+                                            Text(
+                                              '${row.categoryDisplay} • ${row.statusLabel}',
+                                              style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                      PopupMenuButton<String>(
+                                        onSelected: (val) {
+                                          if (val == 'MANUAL_ENTRY') {
+                                            _openManualAttendance(employeeId: row.employeeId);
+                                          } else {
+                                            _markManualAbsence(row, val);
+                                          }
+                                        },
+                                        itemBuilder: (_) => const [
+                                          PopupMenuItem(
+                                            value: 'MANUAL_ENTRY',
+                                            child: Text('Edit / Manual Attendance'),
                                           ),
-                                          Text(
-                                            '${row.categoryDisplay} • ${row.statusLabel}',
-                                            style: const TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                                          PopupMenuItem(
+                                            value: 'FULL_ABSENT',
+                                            child: Text('Mark Full Day Absent'),
+                                          ),
+                                          PopupMenuItem(
+                                            value: 'HALF_DAY',
+                                            child: Text('Mark Half Day Absent'),
                                           ),
                                         ],
                                       ),
-                                    ),
-                                    PopupMenuButton<String>(
-                                      onSelected: (val) => _markManualAbsence(row, val),
-                                      itemBuilder: (_) => const [
-                                        PopupMenuItem(
-                                          value: 'FULL_ABSENT',
-                                          child: Text('Mark Full Day Absent'),
-                                        ),
-                                        PopupMenuItem(
-                                          value: 'HALF_DAY',
-                                          child: Text('Mark Half Day Absent'),
-                                        ),
-                                      ],
-                                    ),
-                                  ],
-                                ),
-                                const Divider(height: 16),
-                                Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    _MiniTiming(label: 'Work Start', value: row.workStart),
-                                    _MiniTiming(label: 'Lunch Start', value: row.lunchStart),
-                                    _MiniTiming(label: 'Lunch End', value: row.lunchEnd),
-                                    _MiniTiming(label: 'Work End', value: row.workEnd),
-                                  ],
-                                ),
-                              ],
+                                    ],
+                                  ),
+                                  const Divider(height: 16),
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      _MiniTiming(label: 'Work Start', value: row.workStart),
+                                      _MiniTiming(label: 'Lunch Start', value: row.lunchStart),
+                                      _MiniTiming(label: 'Lunch End', value: row.lunchEnd),
+                                      _MiniTiming(label: 'Work End', value: row.workEnd),
+                                    ],
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         ),

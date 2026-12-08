@@ -2,8 +2,10 @@ from django.urls import path
 from attendance.views import (
     OrganizationHolidayDeleteView,
     OrganizationHolidayListCreateView,
+    OwnerEmployeeDayDetailView,
     OwnerEmployeeMonthlyReportView,
     OwnerManualAbsenceView,
+    OwnerManualEntryView,
     OwnerMonitoringOverviewView,
     OwnerWorkOutsideDecisionView,
     OwnerWorkOutsideRequestListView,
@@ -33,6 +35,8 @@ urlpatterns = [
         name="attendance-request-reject",
     ),
     path("monitoring/manual-status/", OwnerManualAbsenceView.as_view(), name="attendance-manual-status"),
+    path("monitoring/employee-day/", OwnerEmployeeDayDetailView.as_view(), name="attendance-employee-day"),
+    path("monitoring/manual-entry/", OwnerManualEntryView.as_view(), name="attendance-manual-entry"),
     path(
         "monitoring/employees/<int:employee_id>/report/",
         OwnerEmployeeMonthlyReportView.as_view(),

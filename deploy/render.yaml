@@ -15,11 +15,9 @@ services:
       - key: TIME_ZONE
         value: "Asia/Kolkata"
       - key: ENABLE_IN_PROCESS_SCHEDULER
-        value: "True"
+        value: "False"
       - key: DATABASE_URL
-        fromDatabase:
-          name: dms-postgres
-          property: connectionString
+        sync: false
 
   - type: cron
     name: dms-auto-absence-ist
@@ -34,10 +32,15 @@ services:
           type: web
           name: dms-backend
           envVarKey: SECRET_KEY
+      - key: TIME_ZONE
+        value: "Asia/Kolkata"
+      - key: ENABLE_IN_PROCESS_SCHEDULER
+        value: "False"
       - key: DATABASE_URL
-        fromDatabase:
-          name: dms-postgres
-          property: connectionString
+        fromService:
+          type: web
+          name: dms-backend
+          envVarKey: DATABASE_URL
 
   - type: cron
     name: dms-attendance-retention-ist
@@ -52,11 +55,12 @@ services:
           type: web
           name: dms-backend
           envVarKey: SECRET_KEY
+      - key: TIME_ZONE
+        value: "Asia/Kolkata"
+      - key: ENABLE_IN_PROCESS_SCHEDULER
+        value: "False"
       - key: DATABASE_URL
-        fromDatabase:
-          name: dms-postgres
-          property: connectionString
-
-databases:
-  - name: dms-postgres
-    plan: starter
+        fromService:
+          type: web
+          name: dms-backend
+          envVarKey: DATABASE_URL

@@ -37,6 +37,7 @@ Timezone: All timestamps and dates are evaluated and returned in `Asia/Kolkata` 
 - `GET /api/v1/employees/<employee_id>/` — Retrieve employee details.
 - `PATCH /api/v1/employees/<employee_id>/` — Update `name`, `mobile_number`, `category`, `is_active`.
 - `POST /api/v1/employees/<employee_id>/reset-password/` — Reset password (`password`, `confirm_password`).
+- `POST /api/v1/employees/<employee_id>/reset-device/` — Revoke active session(s) and release device installation binding so the employee can log in on a new installation.
 
 ---
 
@@ -48,10 +49,12 @@ Timezone: All timestamps and dates are evaluated and returned in `Asia/Kolkata` 
 - `POST /api/v1/attendance/qr-submit/` — `{ "latitude", "longitude", "qr_token", "event_type" }` -> records official attendance with server IST timestamp.
 - `GET /api/v1/attendance/work-outside/` — List eligible Work Outside events & today's requests.
 - `POST /api/v1/attendance/work-outside/` — Submit `PENDING` Work Outside request (`{ "event_type" }`). Does not mark official attendance until Owner accepts.
-- `GET /api/v1/attendance/monitoring/overview/?date=YYYY-MM-DD` *(Owner only)* — Daily overview of all employees + `pending_requests_count`.
-- `GET /api/v1/attendance/monitoring/requests/?status=PENDING` *(Owner only)* — List Work Outside requests.
+- `GET /api/v1/attendance/monitoring/overview/?date=YYYY-MM-DD` *(Owner only)* — Daily overview of non-Owner employees (`EMPLOYEE` and `COMPUTER_OPERATOR`), summary counts, `timing_sources`, and `pending_requests_count`.
+- `GET /api/v1/attendance/monitoring/requests/?status=PENDING` *(Owner only)* — List Work Outside requests (excludes Owners).
 - `POST /api/v1/attendance/monitoring/requests/<request_id>/accept/` *(Owner only)* — Approve request and create official `AttendanceRecord`.
 - `POST /api/v1/attendance/monitoring/requests/<request_id>/reject/` *(Owner only)* — Reject request without marking attendance.
+- `GET /api/v1/attendance/monitoring/employee-day/?employee_id=ID&date=YYYY-MM-DD` *(Owner only)* — Load existing timings (with source), status, retention window info, and manual audit history for an employee & date.
+- `POST /api/v1/attendance/monitoring/manual-entry/` *(Owner only)* — Save manual timings (`work_start`, `lunch_start`, `lunch_end`, `work_end` in IST `HH:MM`) and `attendance_status` (`NORMAL` | `FULL_ABSENT` | `HALF_DAY`) with audit trail.
 - `POST /api/v1/attendance/monitoring/manual-status/` *(Owner only)* — `{ "employee_id", "date", "status": "FULL_ABSENT"|"HALF_DAY" }`.
 - `GET /api/v1/attendance/monitoring/employees/<employee_id>/report/?year=YYYY&month=M` *(Owner only)* — Monthly present/absent totals (`1`, `0.5`, holidays=`0`) and attendance history table.
 - `GET /api/v1/attendance/holidays/` *(Owner only)* — List organization holidays.

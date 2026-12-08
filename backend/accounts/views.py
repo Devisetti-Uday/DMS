@@ -119,12 +119,21 @@ class LoginView(APIView):
                 .first()
             )
             if other_active is not None:
+                if locked_employee.is_owner:
+                    msg = (
+                        "This Owner account already has an active session on another device or previous app installation. "
+                        "If you reinstalled the app or cleared app data, contact your system administrator "
+                        "to run the Owner device recovery procedure."
+                    )
+                else:
+                    msg = (
+                        "This account already has an active session on another device or previous app installation. "
+                        "Only one active session per account is permitted. "
+                        "Ask your Organization Owner to reset your device binding in Employee Management."
+                    )
                 return Response(
                     {
-                        "detail": (
-                            "This account is already logged in on another device. "
-                            "Only one active session per employee is permitted."
-                        ),
+                        "detail": msg,
                         "code": "ACTIVE_SESSION_EXISTS",
                     },
                     status=status.HTTP_409_CONFLICT,
@@ -284,6 +293,45 @@ class EmployeePasswordResetView(APIView):
             )
 
         return Response({"detail": "Password reset successfully."})
+
+
+class EmployeeDeviceResetView(APIView):
+    """Owner-only reset of an employee's device binding & active session after app reinstall/data clear."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, employee_id):
+        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        if employee.pk == request.user.pk:
+            return Response(
+                {
+                    "detail": (
+                        "You cannot reset your own active device binding from here. "
+                        "Use Logout to sign out normally, or administrator recovery if locked out."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            locked = Employee.objects.select_for_update().get(pk=employee.pk)
+            now = timezone.now()
+            sessions_revoked = AuthSession.objects.filter(employee=locked, is_active=True).update(
+                is_active=False,
+                logged_out_at=now,
+            )
+            devices_released, _ = DeviceInstallation.objects.filter(employee=locked).delete()
+
+        return Response(
+            {
+                "detail": (
+                    f"Device binding reset for {locked.name}. "
+                    "Previous sessions have been revoked and they may now log in on a fresh installation."
+                ),
+                "sessions_revoked": sessions_revoked,
+                "devices_released": devices_released,
+            }
+        )
 
 
 class OrganizationLocationView(APIView):

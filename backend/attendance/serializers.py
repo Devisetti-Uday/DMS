@@ -7,6 +7,7 @@ from attendance.models import (
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
+    ManualAttendanceAudit,
     OrganizationHoliday,
     WorkOutsideRequest,
 )
@@ -108,3 +109,59 @@ class OrganizationHolidayCreateSerializer(serializers.Serializer):
     def validate_title(self, value):
         cleaned = (value or "").strip()
         return cleaned or "Organization Holiday"
+
+
+class ManualAttendanceEntrySerializer(serializers.Serializer):
+    employee_id = serializers.IntegerField()
+    date = serializers.DateField()
+    attendance_status = serializers.ChoiceField(
+        choices=[
+            ("NORMAL", "Normal Attendance"),
+            (AttendanceDailyStatus.StatusChoices.FULL_ABSENT, "Full-Day Absent"),
+            (AttendanceDailyStatus.StatusChoices.HALF_DAY, "Half-Day Absent"),
+        ]
+    )
+    work_start = serializers.TimeField(
+        required=False, allow_null=True, input_formats=["%H:%M", "%H:%M:%S"]
+    )
+    lunch_start = serializers.TimeField(
+        required=False, allow_null=True, input_formats=["%H:%M", "%H:%M:%S"]
+    )
+    lunch_end = serializers.TimeField(
+        required=False, allow_null=True, input_formats=["%H:%M", "%H:%M:%S"]
+    )
+    work_end = serializers.TimeField(
+        required=False, allow_null=True, input_formats=["%H:%M", "%H:%M:%S"]
+    )
+    confirm = serializers.BooleanField(required=False, default=False)
+    notes = serializers.CharField(max_length=255, required=False, allow_blank=True, default="")
+
+
+class ManualAttendanceAuditSerializer(serializers.ModelSerializer):
+    employee_id = serializers.IntegerField(source="employee.id", read_only=True)
+    employee_name = serializers.CharField(source="employee.name", read_only=True)
+    modified_by_name = serializers.CharField(source="modified_by.name", read_only=True, default=None)
+    operation_type_display = serializers.CharField(source="get_operation_type_display", read_only=True)
+    modified_at_ist = serializers.SerializerMethodField()
+
+    class Meta:
+        model = ManualAttendanceAudit
+        fields = [
+            "id",
+            "employee_id",
+            "employee_name",
+            "attendance_date",
+            "modified_by_name",
+            "modified_at",
+            "modified_at_ist",
+            "operation_type",
+            "operation_type_display",
+            "previous_status",
+            "new_status",
+            "previous_timings",
+            "new_timings",
+            "notes",
+        ]
+
+    def get_modified_at_ist(self, obj):
+        return timezone.localtime(obj.modified_at).strftime("%Y-%m-%d %I:%M %p")

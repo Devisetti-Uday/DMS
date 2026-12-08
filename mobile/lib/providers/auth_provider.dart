@@ -23,8 +23,8 @@ class AuthProvider extends ChangeNotifier {
   String? _reauthNotice;
   bool _isBusy = false;
 
-  AuthProvider() {
-    api = ApiClient(onUnauthorized: _handleSessionInvalidated);
+  AuthProvider({ApiClient? apiClient}) {
+    api = apiClient ?? ApiClient(onUnauthorized: _handleSessionInvalidated);
   }
 
   AppLaunchStage get stage => _stage;

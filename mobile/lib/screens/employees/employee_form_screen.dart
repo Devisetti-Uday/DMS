@@ -141,6 +141,48 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
     }
   }
 
+  Future<void> _confirmAndResetDevice() async {
+    final emp = widget.existingEmployee!;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Reset Device Binding • ${emp.name}'),
+        content: const Text(
+          'This will immediately log out any active session and release the previous device binding. '
+          'Use this if the employee reinstalled the app, cleared app data, or switched phones.',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.danger,
+              minimumSize: const Size(120, 40),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Reset Device'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _saving = true);
+    try {
+      final res = await context.read<AuthProvider>().api.post('/employees/${emp.id}/reset-device/');
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(res['detail']?.toString() ?? 'Device binding reset successfully.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _saving = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString())));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -207,6 +249,18 @@ class _EmployeeFormScreenState extends State<EmployeeFormScreen> {
                   icon: const Icon(Icons.lock_reset),
                   label: const Text('Reset Password'),
                 ),
+                if (context.read<AuthProvider>().currentUser?.id != widget.existingEmployee!.id) ...[
+                  const SizedBox(height: 12),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size(double.infinity, 48),
+                      foregroundColor: AppTheme.danger,
+                    ),
+                    onPressed: _saving ? null : _confirmAndResetDevice,
+                    icon: const Icon(Icons.phonelink_erase),
+                    label: const Text('Reset Device Binding'),
+                  ),
+                ],
               ],
             ],
           ),

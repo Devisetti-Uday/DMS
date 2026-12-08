@@ -19,6 +19,7 @@ class AttendanceRecord(models.Model):
     class SourceChoices(models.TextChoices):
         QR = "QR", "QR Scan"
         WORK_OUTSIDE = "WORK_OUTSIDE", "Work Outside"
+        MANUAL_OWNER = "MANUAL_OWNER", "Manual (Owner)"
 
     organization = models.ForeignKey(
         Organization,
@@ -193,3 +194,48 @@ class OrganizationHoliday(models.Model):
 
     def __str__(self):
         return f"{self.organization.name} - {self.holiday_date} ({self.title})"
+
+
+class ManualAttendanceAudit(models.Model):
+    """Immutable audit log for every Owner manual attendance entry or status change."""
+
+    class OperationChoices(models.TextChoices):
+        MANUAL_TIMING = "MANUAL_TIMING", "Manual Timing Entry"
+        FULL_ABSENT = "FULL_ABSENT", "Full-Day Absent"
+        HALF_DAY = "HALF_DAY", "Half-Day Absent"
+
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="manual_attendance_audits",
+    )
+    employee = models.ForeignKey(
+        Employee,
+        on_delete=models.CASCADE,
+        related_name="manual_attendance_audits",
+    )
+    attendance_date = models.DateField(db_index=True)
+    modified_by = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="performed_attendance_audits",
+    )
+    modified_at = models.DateTimeField(auto_now_add=True)
+    operation_type = models.CharField(max_length=20, choices=OperationChoices.choices)
+    previous_status = models.CharField(max_length=20, blank=True, default="")
+    new_status = models.CharField(max_length=20)
+    previous_timings = models.JSONField(default=dict)
+    new_timings = models.JSONField(default=dict)
+    notes = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        ordering = ["-modified_at"]
+        indexes = [
+            models.Index(fields=["organization", "attendance_date"]),
+            models.Index(fields=["employee", "attendance_date"]),
+        ]
+
+    def __str__(self):
+        return f"Audit({self.employee.name}, {self.attendance_date}, {self.operation_type})"

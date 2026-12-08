@@ -122,6 +122,9 @@ class MonitoringEmployeeRow {
   final String workEnd;
   final String status;
   final String statusLabel;
+  final String? statusSource;
+  final Map<String, String?> timingSources;
+  final bool hasManualEntries;
 
   const MonitoringEmployeeRow({
     required this.employeeId,
@@ -133,9 +136,14 @@ class MonitoringEmployeeRow {
     required this.workEnd,
     required this.status,
     required this.statusLabel,
+    this.statusSource,
+    this.timingSources = const {},
+    this.hasManualEntries = false,
   });
 
   factory MonitoringEmployeeRow.fromJson(Map<String, dynamic> json) {
+    final rawSources = Map<String, dynamic>.from(json['timing_sources'] as Map? ?? {});
+    final parsedSources = rawSources.map((k, v) => MapEntry(k, v?.toString()));
     return MonitoringEmployeeRow(
       employeeId: json['employee_id'] as int,
       employeeName: json['employee_name'] as String,
@@ -146,6 +154,9 @@ class MonitoringEmployeeRow {
       workEnd: (json['work_end'] ?? '-') as String,
       status: (json['status'] ?? 'NOT_MARKED') as String,
       statusLabel: (json['status_label'] ?? '-') as String,
+      statusSource: json['status_source'] as String?,
+      timingSources: parsedSources,
+      hasManualEntries: (json['has_manual_entries'] ?? false) as bool,
     );
   }
 }
@@ -178,6 +189,7 @@ class MonthlyHistoryRow {
   final String workEnd;
   final String status;
   final String statusLabel;
+  final bool hasManualEntries;
 
   const MonthlyHistoryRow({
     required this.date,
@@ -187,6 +199,7 @@ class MonthlyHistoryRow {
     required this.workEnd,
     required this.status,
     required this.statusLabel,
+    this.hasManualEntries = false,
   });
 
   factory MonthlyHistoryRow.fromJson(Map<String, dynamic> json) {
@@ -198,6 +211,48 @@ class MonthlyHistoryRow {
       workEnd: (json['work_end'] ?? '-') as String,
       status: (json['status'] ?? '') as String,
       statusLabel: (json['status_label'] ?? '') as String,
+      hasManualEntries: (json['has_manual_entries'] ?? false) as bool,
+    );
+  }
+}
+
+class ManualAttendanceAuditModel {
+  final int id;
+  final String attendanceDate;
+  final String modifiedByName;
+  final String modifiedAtIst;
+  final String operationType;
+  final String operationTypeDisplay;
+  final String previousStatus;
+  final String newStatus;
+  final Map<String, dynamic> previousTimings;
+  final Map<String, dynamic> newTimings;
+
+  const ManualAttendanceAuditModel({
+    required this.id,
+    required this.attendanceDate,
+    required this.modifiedByName,
+    required this.modifiedAtIst,
+    required this.operationType,
+    required this.operationTypeDisplay,
+    required this.previousStatus,
+    required this.newStatus,
+    required this.previousTimings,
+    required this.newTimings,
+  });
+
+  factory ManualAttendanceAuditModel.fromJson(Map<String, dynamic> json) {
+    return ManualAttendanceAuditModel(
+      id: json['id'] as int,
+      attendanceDate: (json['attendance_date'] ?? '') as String,
+      modifiedByName: (json['modified_by_name'] ?? 'Owner') as String,
+      modifiedAtIst: (json['modified_at_ist'] ?? '') as String,
+      operationType: (json['operation_type'] ?? '') as String,
+      operationTypeDisplay: (json['operation_type_display'] ?? '') as String,
+      previousStatus: (json['previous_status'] ?? '') as String,
+      newStatus: (json['new_status'] ?? '') as String,
+      previousTimings: Map<String, dynamic>.from(json['previous_timings'] as Map? ?? {}),
+      newTimings: Map<String, dynamic>.from(json['new_timings'] as Map? ?? {}),
     );
   }
 }

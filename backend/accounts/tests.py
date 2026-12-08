@@ -1,10 +1,11 @@
 """Comprehensive tests for Organization, Auth, Device Binding, Single Session, Profile & Employee Management."""
 
+from django.core.management import call_command
 from django.test import TestCase
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts.models import AuthSession, Employee, Organization
+from accounts.models import AuthSession, DeviceInstallation, Employee, Organization
 
 
 class AccountsAndSecurityTests(TestCase):
@@ -204,3 +205,61 @@ class AccountsAndSecurityTests(TestCase):
                 self.assertEqual(qr_res_2.data["qr"]["qr_token"], qr_res.data["qr"]["qr_token"])
             else:
                 self.assertEqual(qr_res.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_authorized_device_reset_and_owner_recovery(self):
+        # 1. Employee logs in on installation-1
+        emp_login = self._login(self.org_a, self.emp_a, "Password123", "emp-reinstall-old")
+        self.assertEqual(emp_login.status_code, status.HTTP_200_OK)
+        old_emp_token = emp_login.data["token"]
+
+        # 2. Employee clears app data / reinstalls -> gets new installation UUID -> blocked (409)
+        blocked = self._login(self.org_a, self.emp_a, "Password123", "emp-reinstall-new")
+        self.assertEqual(blocked.status_code, status.HTTP_409_CONFLICT)
+        self.assertEqual(blocked.data["code"], "ACTIVE_SESSION_EXISTS")
+
+        # 3. Unauthorized device reset attempts (Employee, Computer Operator, cross-org Owner) are blocked
+        op_token = self._login(self.org_a, self.operator_a, "Password123", "op-reset-test").data["token"]
+        for unauth_tok in (old_emp_token, op_token):
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {unauth_tok}")
+            self.assertEqual(
+                self.client.post(f"/api/v1/employees/{self.emp_a.id}/reset-device/").status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+        owner_b_tok = self._login(self.org_b, self.owner_b, "Password123", "own-b-reset-test").data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_b_tok}")
+        self.assertEqual(
+            self.client.post(f"/api/v1/employees/{self.emp_a.id}/reset-device/").status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # 4. Owner A performs authorized device reset for Employee A
+        owner_a_tok = self._login(self.org_a, self.owner_a, "Password123", "own-a-install-old").data["token"]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_a_tok}")
+        reset_res = self.client.post(f"/api/v1/employees/{self.emp_a.id}/reset-device/")
+        self.assertEqual(reset_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(DeviceInstallation.objects.filter(employee=self.emp_a).count(), 0)
+
+        # 5. Old Employee A token is immediately revoked (401)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {old_emp_token}")
+        self.assertEqual(self.client.get("/api/v1/auth/session/").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.client.credentials()
+
+        # 6. Employee A can now log in with the new installation UUID
+        relogin = self._login(self.org_a, self.emp_a, "Password123", "emp-reinstall-new")
+        self.assertEqual(relogin.status_code, status.HTTP_200_OK)
+
+        # 7. Owner loses app data -> blocked on new UUID until administrator runs recover_owner_device
+        owner_blocked = self._login(self.org_a, self.owner_a, "Password123", "own-a-install-new")
+        self.assertEqual(owner_blocked.status_code, status.HTTP_409_CONFLICT)
+
+        call_command("recover_owner_device", org_code=self.org_a.code, mobile=self.owner_a.mobile_number)
+
+        # Old Owner token is revoked (401)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {owner_a_tok}")
+        self.assertEqual(self.client.get("/api/v1/auth/session/").status_code, status.HTTP_401_UNAUTHORIZED)
+        self.client.credentials()
+
+        # Owner can now log in on fresh installation UUID
+        owner_recovered = self._login(self.org_a, self.owner_a, "Password123", "own-a-install-new")
+        self.assertEqual(owner_recovered.status_code, status.HTTP_200_OK)

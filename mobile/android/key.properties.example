@@ -1,4 +1,4 @@
-storePassword=replace-with-store-password
-keyPassword=replace-with-key-password
-keyAlias=dms_release
-storeFile=app/dms-release-keystore.jks
+storePassword=YOUR_KEYSTORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=dms-release
+storeFile=app/dms-release.jks

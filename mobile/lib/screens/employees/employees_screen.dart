@@ -116,7 +116,11 @@ class _EmployeesScreenState extends State<EmployeesScreen> {
                               ),
                             ),
                             title: Text(emp.name, style: const TextStyle(fontWeight: FontWeight.w700)),
-                            subtitle: Text('${emp.mobileNumber} • ${emp.categoryDisplay}'),
+                            subtitle: Text(
+                              emp.isOwner
+                                  ? '${emp.mobileNumber} • ${emp.categoryDisplay} (Excluded from attendance)'
+                                  : '${emp.mobileNumber} • ${emp.categoryDisplay}',
+                            ),
                             trailing: IconButton(
                               tooltip: 'Edit Employee',
                               icon: const Icon(Icons.edit_outlined),
@@ -128,10 +132,20 @@ class _EmployeesScreenState extends State<EmployeesScreen> {
                                 if (updated == true) _loadEmployees();
                               },
                             ),
-                            onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(builder: (_) => EmployeeReportScreen(employee: emp)),
-                            ),
+                            onTap: () async {
+                              if (emp.isOwner) {
+                                final updated = await Navigator.push<bool>(
+                                  context,
+                                  MaterialPageRoute(builder: (_) => EmployeeFormScreen(existingEmployee: emp)),
+                                );
+                                if (updated == true) _loadEmployees();
+                                return;
+                              }
+                              Navigator.push(
+                                context,
+                                MaterialPageRoute(builder: (_) => EmployeeReportScreen(employee: emp)),
+                              );
+                            },
                           ),
                         ),
                       ),
