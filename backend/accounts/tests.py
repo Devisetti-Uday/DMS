@@ -1,11 +1,16 @@
 """Comprehensive tests for Organization, Auth, Device Binding, Single Session, Profile & Employee Management."""
 
+import re
+from datetime import timedelta
+
+from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts.models import AuthSession, DeviceInstallation, Employee, Organization
+from accounts.models import AppRelease, AuthSession, DeviceInstallation, Employee, Organization, OrganizationEmailConfig
 
 
 class AccountsAndSecurityTests(TestCase):
@@ -263,3 +268,200 @@ class AccountsAndSecurityTests(TestCase):
         # Owner can now log in on fresh installation UUID
         owner_recovered = self._login(self.org_a, self.owner_a, "Password123", "own-a-install-new")
         self.assertEqual(owner_recovered.status_code, status.HTTP_200_OK)
+
+
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+class OrganizationEmailAndAppReleaseTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.org_a = Organization.objects.create(name="Alpha Distributors", code="alpha")
+        self.owner_a = Employee.objects.create_employee(
+            organization=self.org_a,
+            name="Owner A",
+            mobile_number="9876543210",
+            category=Employee.CategoryChoices.OWNER,
+            password="Password123",
+        )
+        self.operator_a = Employee.objects.create_employee(
+            organization=self.org_a,
+            name="Operator A",
+            mobile_number="9876543211",
+            category=Employee.CategoryChoices.COMPUTER_OPERATOR,
+            password="Password123",
+        )
+        self.emp_a = Employee.objects.create_employee(
+            organization=self.org_a,
+            name="Employee A",
+            mobile_number="9876543212",
+            category=Employee.CategoryChoices.EMPLOYEE,
+            password="Password123",
+        )
+
+    def _auth(self, user, uuid):
+        res = self.client.post(
+            "/api/v1/auth/login/",
+            {
+                "organization_id": user.organization_id,
+                "employee_id": user.id,
+                "password": "Password123",
+                "installation_uuid": uuid,
+                "device_name": "Pixel 8",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['token']}")
+
+    def test_organization_email_configuration_verification_and_permissions(self):
+        # Unauthorized roles cannot access or mutate email configuration
+        for user, uuid in ((self.emp_a, "emp-email-1"), (self.operator_a, "op-email-1")):
+            self._auth(user, uuid)
+            self.assertEqual(self.client.get("/api/v1/organizations/current/email/").status_code, status.HTTP_403_FORBIDDEN)
+            self.assertEqual(
+                self.client.put(
+                    "/api/v1/organizations/current/email/",
+                    {"email": "reports@alpha.example"},
+                    format="json",
+                ).status_code,
+                status.HTTP_403_FORBIDDEN,
+            )
+
+        self._auth(self.owner_a, "owner-email-1")
+
+        # Invalid email rejected
+        invalid_res = self.client.put(
+            "/api/v1/organizations/current/email/",
+            {"email": "not-an-email"},
+            format="json",
+        )
+        self.assertEqual(invalid_res.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Cannot send test email before verification
+        add_res = self.client.put(
+            "/api/v1/organizations/current/email/",
+            {"email": "Owner.Reports@Alpha.example"},
+            format="json",
+        )
+        self.assertEqual(add_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(add_res.data["email_config"]["email"], "owner.reports@alpha.example")
+        self.assertFalse(add_res.data["email_config"]["is_verified"])
+
+        unverified_test = self.client.post("/api/v1/organizations/current/email/test/")
+        self.assertEqual(unverified_test.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Request verification sends OTP email via locmem backend
+        mail.outbox.clear()
+        req_otp = self.client.post("/api/v1/organizations/current/email/request-verification/")
+        self.assertEqual(req_otp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 1)
+        match = re.search(r"\b(\d{6})\b", mail.outbox[0].body)
+        self.assertIsNotNone(match)
+        otp_code = match.group(1)
+
+        # Wrong OTP fails
+        bad_verify = self.client.post(
+            "/api/v1/organizations/current/email/verify/",
+            {"otp": "000000" if otp_code != "000000" else "111111"},
+            format="json",
+        )
+        self.assertEqual(bad_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Correct OTP verifies address
+        ok_verify = self.client.post(
+            "/api/v1/organizations/current/email/verify/",
+            {"otp": otp_code},
+            format="json",
+        )
+        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
+        self.assertTrue(ok_verify.data["email_config"]["is_verified"])
+
+        # Test email succeeds once verified
+        mail.outbox.clear()
+        test_res = self.client.post("/api/v1/organizations/current/email/test/")
+        self.assertEqual(test_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["owner.reports@alpha.example"])
+
+        # Updating email resets verification status
+        update_res = self.client.put(
+            "/api/v1/organizations/current/email/",
+            {"email": "new@alpha.example"},
+            format="json",
+        )
+        self.assertEqual(update_res.status_code, status.HTTP_200_OK)
+        self.assertFalse(update_res.data["email_config"]["is_verified"])
+
+        # Expired OTP rejected
+        self.client.post("/api/v1/organizations/current/email/request-verification/")
+        cfg = OrganizationEmailConfig.objects.get(organization=self.org_a)
+        cfg.verification_expires_at = timezone.now() - timedelta(minutes=1)
+        cfg.save(update_fields=["verification_expires_at"])
+        expired_verify = self.client.post(
+            "/api/v1/organizations/current/email/verify/",
+            {"otp": "123456"},
+            format="json",
+        )
+        self.assertEqual(expired_verify.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_app_release_version_check_and_permissions(self):
+        # Staff cannot create releases
+        self._auth(self.emp_a, "emp-app-1")
+        deny_create = self.client.post(
+            "/api/v1/app/releases/",
+            {
+                "version_name": "1.1.0",
+                "version_code": 2,
+                "minimum_supported_version_code": 1,
+                "apk_url": "https://github.com/Devisetti-Uday/DMS/releases/download/v1.1.0/app.apk",
+            },
+            format="json",
+        )
+        self.assertEqual(deny_create.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Owner publishes optional release v2
+        self._auth(self.owner_a, "owner-app-1")
+        create_res = self.client.post(
+            "/api/v1/app/releases/",
+            {
+                "version_name": "1.1.0",
+                "version_code": 2,
+                "minimum_supported_version_code": 1,
+                "apk_url": "https://github.com/Devisetti-Uday/DMS/releases/download/v1.1.0/app.apk",
+                "release_notes": "Bug fixes",
+                "is_mandatory": False,
+                "is_active": True,
+            },
+            format="json",
+        )
+        self.assertEqual(create_res.status_code, status.HTTP_201_CREATED)
+        rel_id = create_res.data["release"]["id"]
+
+        # Employee on versionCode 1 gets optional update; on versionCode 2 gets no update
+        self._auth(self.emp_a, "emp-app-1")
+        opt_check = self.client.get("/api/v1/app/version/?current_version_code=1")
+        self.assertEqual(opt_check.status_code, status.HTTP_200_OK)
+        self.assertTrue(opt_check.data["update_available"])
+        self.assertFalse(opt_check.data["is_mandatory"])
+
+        up_to_date = self.client.get("/api/v1/app/version/?current_version_code=2")
+        self.assertFalse(up_to_date.data["update_available"])
+        self.assertFalse(up_to_date.data["is_mandatory"])
+
+        # Raising minimum_supported_version_code forces mandatory update for versionCode 1
+        self._auth(self.owner_a, "owner-app-1")
+        patch_res = self.client.patch(
+            f"/api/v1/app/releases/{rel_id}/",
+            {"minimum_supported_version_code": 2},
+            format="json",
+        )
+        self.assertEqual(patch_res.status_code, status.HTTP_200_OK)
+        forced_check = self.client.get("/api/v1/app/version/?current_version_code=1")
+        self.assertTrue(forced_check.data["update_available"])
+        self.assertTrue(forced_check.data["is_mandatory"])
+
+        # Deactivating release hides it from version checks
+        self.client.patch(f"/api/v1/app/releases/{rel_id}/", {"is_active": False}, format="json")
+        self.assertFalse(AppRelease.objects.get(pk=rel_id).is_active)
+        after_deactivate = self.client.get("/api/v1/app/version/?current_version_code=1")
+        self.assertFalse(after_deactivate.data["update_available"])
+        self.assertIsNone(after_deactivate.data["latest_release"])

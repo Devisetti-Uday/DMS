@@ -6,6 +6,7 @@ import '../../models/models.dart';
 import '../../providers/auth_provider.dart';
 import '../../widgets/org_app_bar.dart';
 import '../employees/employees_screen.dart';
+import 'attendance_rules_screen.dart';
 import 'my_profile_screen.dart';
 import 'org_location_screen.dart';
 import 'org_qr_screen.dart';
@@ -91,7 +92,12 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 subtitle: Text('${user.categoryDisplay} • ${user.mobileNumber}'),
               ),
             ),
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
+            const Text(
+              'Account & Team',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppTheme.textSecondary),
+            ),
+            const SizedBox(height: 8),
             // Option 1: My Profile (Read-Only)
             Card(
               child: ListTile(
@@ -122,8 +128,30 @@ class _ProfileScreenState extends State<ProfileScreen> {
                 ),
               ),
             ),
+            const SizedBox(height: 18),
+            const Text(
+              'Organization & Attendance Settings',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: AppTheme.textSecondary),
+            ),
+            const SizedBox(height: 8),
+            // Option 3: Attendance Rules (Owner only)
+            Card(
+              child: ListTile(
+                leading: const CircleAvatar(
+                  backgroundColor: Color(0xFFEFF6FF),
+                  child: Icon(Icons.rule, color: AppTheme.primary),
+                ),
+                title: const Text('Attendance Rules', style: TextStyle(fontWeight: FontWeight.w700)),
+                subtitle: const Text('Configure weekday Normal or Double deduction rules'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const AttendanceRulesScreen()),
+                ),
+              ),
+            ),
             const SizedBox(height: 10),
-            // Option 3: View Organization QR Code (Owner only)
+            // Option 4: View Organization QR Code (Owner only)
             Card(
               child: ListTile(
                 leading: const CircleAvatar(
@@ -137,7 +165,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ),
             const SizedBox(height: 10),
-            // Option 4: Update Organization Location
+            // Option 5: Update Organization Location
             Card(
               child: ListTile(
                 leading: const CircleAvatar(

@@ -190,6 +190,8 @@ class MonthlyHistoryRow {
   final String status;
   final String statusLabel;
   final bool hasManualEntries;
+  final String deductionRule;
+  final num? absentDaysDeducted;
 
   const MonthlyHistoryRow({
     required this.date,
@@ -200,6 +202,8 @@ class MonthlyHistoryRow {
     required this.status,
     required this.statusLabel,
     this.hasManualEntries = false,
+    this.deductionRule = 'NORMAL',
+    this.absentDaysDeducted,
   });
 
   factory MonthlyHistoryRow.fromJson(Map<String, dynamic> json) {
@@ -212,6 +216,60 @@ class MonthlyHistoryRow {
       status: (json['status'] ?? '') as String,
       statusLabel: (json['status_label'] ?? '') as String,
       hasManualEntries: (json['has_manual_entries'] ?? false) as bool,
+      deductionRule: (json['deduction_rule'] ?? 'NORMAL') as String,
+      absentDaysDeducted: json['absent_days_deducted'] as num?,
+    );
+  }
+}
+
+class OrganizationAttendanceRules {
+  static const List<String> weekdayKeys = [
+    'monday',
+    'tuesday',
+    'wednesday',
+    'thursday',
+    'friday',
+    'saturday',
+    'sunday',
+  ];
+
+  static const Map<String, String> weekdayLabels = {
+    'monday': 'Monday',
+    'tuesday': 'Tuesday',
+    'wednesday': 'Wednesday',
+    'thursday': 'Thursday',
+    'friday': 'Friday',
+    'saturday': 'Saturday',
+    'sunday': 'Sunday',
+  };
+
+  final Map<String, String> rules;
+  final String? updatedByName;
+  final String? updatedAt;
+
+  const OrganizationAttendanceRules({
+    required this.rules,
+    this.updatedByName,
+    this.updatedAt,
+  });
+
+  factory OrganizationAttendanceRules.defaults() {
+    return OrganizationAttendanceRules(
+      rules: {for (final day in weekdayKeys) day: 'NORMAL'},
+    );
+  }
+
+  factory OrganizationAttendanceRules.fromJson(Map<String, dynamic> json) {
+    final rawRules = Map<String, dynamic>.from(json['rules'] as Map? ?? {});
+    final normalized = <String, String>{};
+    for (final day in weekdayKeys) {
+      final raw = (rawRules[day] ?? json[day] ?? 'NORMAL').toString().toUpperCase();
+      normalized[day] = raw == 'DOUBLE' ? 'DOUBLE' : 'NORMAL';
+    }
+    return OrganizationAttendanceRules(
+      rules: normalized,
+      updatedByName: json['updated_by_name'] as String?,
+      updatedAt: json['updated_at'] as String?,
     );
   }
 }
