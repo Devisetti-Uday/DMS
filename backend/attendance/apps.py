@@ -8,6 +8,15 @@ class AttendanceConfig(AppConfig):
     name = "attendance"
 
     def ready(self):
+        from django.db.models.signals import post_save
+        from accounts.models import Organization
+
+        post_save.connect(
+            _ensure_org_attendance_rule,
+            sender=Organization,
+            dispatch_uid="dms_ensure_org_attendance_rule",
+        )
+
         # Start in-process 11:59 PM IST scheduler only when explicitly enabled and not running management/test commands
         if os.environ.get("ENABLE_IN_PROCESS_SCHEDULER", "False").lower() not in ("1", "true", "yes"):
             return
@@ -49,3 +58,15 @@ class AttendanceConfig(AppConfig):
             replace_existing=True,
         )
         scheduler.start()
+
+
+def _ensure_org_attendance_rule(sender, instance, created, **kwargs):
+    """Automatically creates default all-Normal weekday deduction rules for new organizations."""
+    if not created:
+        return
+    from django.db import connection
+    from attendance.models import OrganizationAttendanceRule
+
+    if OrganizationAttendanceRule._meta.db_table not in connection.introspection.table_names():
+        return
+    OrganizationAttendanceRule.objects.get_or_create(organization=instance)

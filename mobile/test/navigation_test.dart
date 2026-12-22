@@ -83,6 +83,7 @@ void main() {
     );
 
     expect(find.text('View Organization QR Code'), findsOneWidget);
+    expect(find.text('Attendance Rules'), findsOneWidget);
     expect(find.text('My Profile'), findsOneWidget);
     expect(find.text('Change Profile Picture'), findsNothing);
     expect(find.text('Add Profile Picture'), findsNothing);
@@ -101,6 +102,7 @@ void main() {
       );
 
       expect(find.text('View Organization QR Code'), findsNothing);
+      expect(find.text('Attendance Rules'), findsNothing);
       expect(find.text('Change Profile Picture'), findsNothing);
       expect(find.text('Add Profile Picture'), findsNothing);
       expect(find.byType(TextField), findsNothing);

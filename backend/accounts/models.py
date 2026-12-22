@@ -291,3 +291,65 @@ class AuthSession(models.Model):
 
     def __str__(self):
         return f"Session({self.employee.name}, active={self.is_active})"
+
+
+class OrganizationEmailConfig(models.Model):
+    """Organization-level verified email configuration for monthly attendance Excel archives."""
+
+    organization = models.OneToOneField(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="email_config",
+    )
+    email = models.EmailField(max_length=254, blank=True, default="")
+    is_verified = models.BooleanField(default=False)
+    verified_at = models.DateTimeField(null=True, blank=True)
+    verification_code_hash = models.CharField(max_length=64, blank=True, default="")
+    verification_expires_at = models.DateTimeField(null=True, blank=True)
+    verification_attempts = models.PositiveSmallIntegerField(default=0)
+    updated_by = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="updated_email_configs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @staticmethod
+    def hash_otp(code: str) -> str:
+        return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
+
+    def __str__(self):
+        status_label = "verified" if self.is_verified else "unverified"
+        return f"{self.organization.name} Email({self.email or 'none'}, {status_label})"
+
+
+class AppRelease(models.Model):
+    """Backend-managed Android APK release metadata for optional/mandatory in-app updates."""
+
+    version_name = models.CharField(max_length=32)
+    version_code = models.PositiveIntegerField(unique=True)
+    minimum_supported_version_code = models.PositiveIntegerField(default=1)
+    apk_url = models.URLField(max_length=500)
+    apk_sha256 = models.CharField(max_length=64, blank=True, default="")
+    release_notes = models.TextField(blank=True, default="")
+    is_mandatory = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True, db_index=True)
+    released_at = models.DateTimeField(default=timezone.now)
+    created_by = models.ForeignKey(
+        Employee,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="created_app_releases",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-version_code"]
+
+    def __str__(self):
+        return f"DMS v{self.version_name} ({self.version_code})"

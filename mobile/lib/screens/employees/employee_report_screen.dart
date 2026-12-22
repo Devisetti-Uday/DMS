@@ -201,7 +201,8 @@ class _EmployeeReportScreenState extends State<EmployeeReportScreen> {
                                               DataCell(Text(r.workEnd)),
                                               DataCell(
                                                 Text(
-                                                  r.hasManualEntries ? '${r.statusLabel} (Manual)' : r.statusLabel,
+                                                  '${r.hasManualEntries ? '${r.statusLabel} (Manual)' : r.statusLabel}'
+                                                  '${r.deductionRule == 'DOUBLE' && (r.status == 'FULL_ABSENT' || r.status == 'HALF_DAY') ? ' (2x Deduction)' : ''}',
                                                 ),
                                               ),
                                             ],

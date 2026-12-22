@@ -1,6 +1,7 @@
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: dms_db
       POSTGRES_USER: dms_user
@@ -17,19 +18,26 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+    restart: unless-stopped
     depends_on:
       db:
         condition: service_healthy
     environment:
       SECRET_KEY: "${SECRET_KEY:-change-this-in-production}"
       DEBUG: "False"
-      ALLOWED_HOSTS: "*"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,10.0.2.2,backend"
       DATABASE_URL: "postgresql://dms_user:dms_password@db:5432/dms_db"
       TIME_ZONE: "Asia/Kolkata"
       CORS_ALLOW_ALL_ORIGINS: "True"
-      ENABLE_IN_PROCESS_SCHEDULER: "True"
+      ENABLE_IN_PROCESS_SCHEDULER: "False"
     ports:
       - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/', timeout=4).read()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 25s
+      retries: 3
 
 volumes:
   dms_pg_data:

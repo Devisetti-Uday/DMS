@@ -4,7 +4,14 @@ from django.contrib.auth.password_validation import validate_password
 from django.db import IntegrityError
 from rest_framework import serializers
 
-from accounts.models import Employee, Organization, OrganizationLocation, OrganizationQR
+from accounts.models import (
+    AppRelease,
+    Employee,
+    Organization,
+    OrganizationEmailConfig,
+    OrganizationLocation,
+    OrganizationQR,
+)
 from accounts.validators import validate_mobile_number
 
 
@@ -203,3 +210,88 @@ class OrganizationQRSerializer(serializers.ModelSerializer):
     class Meta:
         model = OrganizationQR
         fields = ["qr_token", "version", "updated_at"]
+
+
+class OrganizationEmailConfigSerializer(serializers.ModelSerializer):
+    updated_by_name = serializers.CharField(source="updated_by.name", read_only=True, default=None)
+    has_pending_verification = serializers.SerializerMethodField()
+
+    class Meta:
+        model = OrganizationEmailConfig
+        fields = [
+            "email",
+            "is_verified",
+            "verified_at",
+            "has_pending_verification",
+            "updated_by_name",
+            "updated_at",
+        ]
+
+    def get_has_pending_verification(self, obj):
+        return bool(obj.email and not obj.is_verified)
+
+
+class OrganizationEmailUpdateSerializer(serializers.Serializer):
+    email = serializers.EmailField(max_length=254)
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
+
+class OrganizationEmailVerifySerializer(serializers.Serializer):
+    otp = serializers.CharField(min_length=6, max_length=6)
+
+    def validate_otp(self, value):
+        cleaned = value.strip()
+        if not cleaned.isdigit() or len(cleaned) != 6:
+            raise serializers.ValidationError("Enter the 6-digit verification code.")
+        return cleaned
+
+
+class AppReleaseSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AppRelease
+        fields = [
+            "id",
+            "version_name",
+            "version_code",
+            "minimum_supported_version_code",
+            "apk_url",
+            "apk_sha256",
+            "release_notes",
+            "is_mandatory",
+            "is_active",
+            "released_at",
+        ]
+
+
+class AppReleaseCreateSerializer(serializers.Serializer):
+    version_name = serializers.CharField(max_length=32)
+    version_code = serializers.IntegerField(min_value=1)
+    minimum_supported_version_code = serializers.IntegerField(min_value=1, required=False, default=1)
+    apk_url = serializers.URLField(max_length=500)
+    apk_sha256 = serializers.CharField(max_length=64, required=False, allow_blank=True, default="")
+    release_notes = serializers.CharField(required=False, allow_blank=True, default="")
+    is_mandatory = serializers.BooleanField(required=False, default=False)
+    is_active = serializers.BooleanField(required=False, default=True)
+
+    def validate_apk_sha256(self, value):
+        cleaned = (value or "").strip().lower()
+        if cleaned and (len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned)):
+            raise serializers.ValidationError("apk_sha256 must be a valid 64-character SHA-256 hex digest.")
+        return cleaned
+
+    def validate_apk_url(self, value):
+        cleaned = value.strip()
+        if not cleaned.startswith("https://") and not cleaned.startswith("http://"):
+            raise serializers.ValidationError("APK download URL must use HTTP or HTTPS.")
+        return cleaned
+
+    def validate(self, attrs):
+        if attrs["minimum_supported_version_code"] > attrs["version_code"]:
+            raise serializers.ValidationError(
+                {"minimum_supported_version_code": "Minimum supported version cannot exceed version_code."}
+            )
+        if AppRelease.objects.filter(version_code=attrs["version_code"]).exists():
+            raise serializers.ValidationError({"version_code": "A release with this version_code already exists."})
+        return attrs

@@ -3,10 +3,12 @@ from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.db import transaction
 from django.utils import timezone
 from accounts.models import (
+    AppRelease,
     AuthSession,
     DeviceInstallation,
     Employee,
     Organization,
+    OrganizationEmailConfig,
     OrganizationLocation,
     OrganizationQR,
 )
@@ -82,3 +84,15 @@ class DeviceInstallationAdmin(admin.ModelAdmin):
 class AuthSessionAdmin(admin.ModelAdmin):
     list_display = ("employee", "organization", "is_active", "created_at", "expires_at")
     list_filter = ("is_active", "organization")
+
+
+@admin.register(OrganizationEmailConfig)
+class OrganizationEmailConfigAdmin(admin.ModelAdmin):
+    list_display = ("organization", "email", "is_verified", "verified_at", "updated_at")
+    list_filter = ("is_verified",)
+
+
+@admin.register(AppRelease)
+class AppReleaseAdmin(admin.ModelAdmin):
+    list_display = ("version_name", "version_code", "minimum_supported_version_code", "is_mandatory", "is_active", "released_at")
+    list_filter = ("is_mandatory", "is_active")

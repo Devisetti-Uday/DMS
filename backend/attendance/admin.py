@@ -1,9 +1,12 @@
 from django.contrib import admin
 from attendance.models import (
+    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceRecord,
     ManualAttendanceAudit,
+    OrganizationAttendanceRule,
     OrganizationHoliday,
+    OwnerNotification,
     WorkOutsideRequest,
 )
 
@@ -36,3 +39,31 @@ class OrganizationHolidayAdmin(admin.ModelAdmin):
 class ManualAttendanceAuditAdmin(admin.ModelAdmin):
     list_display = ("employee", "organization", "attendance_date", "operation_type", "previous_status", "new_status", "modified_by", "modified_at")
     list_filter = ("organization", "operation_type", "attendance_date")
+
+
+@admin.register(OwnerNotification)
+class OwnerNotificationAdmin(admin.ModelAdmin):
+    list_display = ("recipient", "organization", "employee_name", "request_status", "is_read", "is_handled", "created_at")
+    list_filter = ("organization", "is_read", "is_handled", "request_status")
+
+
+@admin.register(AttendanceArchiveExport)
+class AttendanceArchiveExportAdmin(admin.ModelAdmin):
+    list_display = ("organization", "report_year", "report_month", "file_name", "email_status", "archive_verified", "db_deleted", "created_at")
+    list_filter = ("organization", "email_status", "archive_verified", "db_deleted")
+
+
+@admin.register(OrganizationAttendanceRule)
+class OrganizationAttendanceRuleAdmin(admin.ModelAdmin):
+    list_display = (
+        "organization",
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+        "updated_by",
+        "updated_at",
+    )

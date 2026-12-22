@@ -1,6 +1,7 @@
 """Views for Employee Attendance, QR/Location Validation, Work Outside, Owner Monitoring, Reports & Holidays."""
 
 from datetime import datetime
+
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -10,37 +11,51 @@ from rest_framework.views import APIView
 
 from accounts.models import Employee, OrganizationQR
 from accounts.permissions import IsOrganizationMember, IsOwner
+from attendance.archival_service import archive_month_for_organization
 from attendance.models import (
+    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
     ManualAttendanceAudit,
+    OrganizationAttendanceRule,
     OrganizationHoliday,
+    OwnerNotification,
     WorkOutsideRequest,
 )
 from attendance.serializers import (
+    AttendanceArchiveExportSerializer,
     LocationCheckSerializer,
     ManualAbsenceSerializer,
     ManualAttendanceAuditSerializer,
     ManualAttendanceEntrySerializer,
+    OrganizationAttendanceRuleSerializer,
+    OrganizationAttendanceRuleUpdateSerializer,
     OrganizationHolidayCreateSerializer,
     OrganizationHolidaySerializer,
+    OwnerNotificationSerializer,
     QRSubmitSerializer,
     QRVerifySerializer,
     WorkOutsideCreateSerializer,
     WorkOutsideRequestSerializer,
 )
 from attendance.services import (
+    ArchivedMonthError,
     ConfirmationRequiredError,
+    acquire_month_attendance_lock,
     apply_manual_attendance_entry,
     build_timings_snapshot,
+    create_work_outside_notifications,
+    ensure_month_not_archived,
     get_day_events_dict,
     get_day_timing_sources_dict,
     get_eligible_events,
     get_ist_today,
     get_monthly_attendance_summary,
     get_retention_cutoff_date,
+    is_month_archived,
     record_official_attendance_event,
+    sync_notifications_on_work_outside_decision,
     validate_event_eligibility,
     validate_org_location_distance,
 )
@@ -242,7 +257,20 @@ class WorkOutsideListCreateView(APIView):
         now = timezone.now()
 
         with transaction.atomic():
+            acquire_month_attendance_lock(request.user.organization_id, today_ist.year, today_ist.month)
             Employee.objects.select_for_update().get(pk=request.user.pk)
+
+            if is_month_archived(request.user.organization, today_ist.year, today_ist.month):
+                return Response(
+                    {
+                        "detail": (
+                            f"Attendance for {today_ist.strftime('%B %Y')} has already been archived "
+                            "and emailed. New Work Outside requests cannot be submitted for an archived month."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             validate_event_eligibility(request.user, today_ist, event_type)
 
             if WorkOutsideRequest.objects.filter(
@@ -262,6 +290,7 @@ class WorkOutsideListCreateView(APIView):
                     employee=request.user,
                     attendance_date=today_ist,
                     event_type=event_type,
+                    reason=serializer.validated_data.get("reason", "").strip(),
                     status=WorkOutsideRequest.StatusChoices.PENDING,
                     requested_at=now,
                 )
@@ -270,6 +299,8 @@ class WorkOutsideListCreateView(APIView):
                     {"detail": "Duplicate Work Outside request is not allowed."},
                     status=status.HTTP_409_CONFLICT,
                 )
+
+            create_work_outside_notifications(req)
 
         return Response(
             {
@@ -446,7 +477,17 @@ class OwnerWorkOutsideDecisionView(APIView):
     decision = None  # "ACCEPT" or "REJECT"
 
     def post(self, request, request_id):
+        wo_meta = get_object_or_404(
+            WorkOutsideRequest,
+            pk=request_id,
+            organization=request.user.organization,
+        )
         with transaction.atomic():
+            acquire_month_attendance_lock(
+                wo_meta.organization_id,
+                wo_meta.attendance_date.year,
+                wo_meta.attendance_date.month,
+            )
             wo_req = get_object_or_404(
                 WorkOutsideRequest.objects.select_for_update().select_related("employee"),
                 pk=request_id,
@@ -460,17 +501,24 @@ class OwnerWorkOutsideDecisionView(APIView):
 
             now = timezone.now()
             if self.decision == "ACCEPT":
-                record = record_official_attendance_event(
-                    employee=wo_req.employee,
-                    event_type=wo_req.event_type,
-                    source=AttendanceRecord.SourceChoices.WORK_OUTSIDE,
-                    target_date=wo_req.attendance_date,
-                    recorded_at=now,
-                )
+                try:
+                    record = record_official_attendance_event(
+                        employee=wo_req.employee,
+                        event_type=wo_req.event_type,
+                        source=AttendanceRecord.SourceChoices.WORK_OUTSIDE,
+                        target_date=wo_req.attendance_date,
+                        recorded_at=now,
+                    )
+                except ArchivedMonthError as exc:
+                    return Response(
+                        {"detail": exc.detail_message},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
                 wo_req.status = WorkOutsideRequest.StatusChoices.APPROVED
                 wo_req.reviewed_by = request.user
                 wo_req.reviewed_at = now
                 wo_req.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+                sync_notifications_on_work_outside_decision(wo_req, request.user)
                 return Response(
                     {
                         "detail": "Work Outside request approved and official attendance recorded.",
@@ -479,10 +527,22 @@ class OwnerWorkOutsideDecisionView(APIView):
                     }
                 )
 
+            try:
+                ensure_month_not_archived(
+                    wo_req.organization,
+                    wo_req.attendance_date.year,
+                    wo_req.attendance_date.month,
+                    f"Attendance for {wo_req.attendance_date.strftime('%B %Y')} has already been "
+                    "archived and emailed, so this request cannot be modified.",
+                )
+            except ArchivedMonthError as exc:
+                return Response({"detail": exc.detail_message}, status=status.HTTP_400_BAD_REQUEST)
+
             wo_req.status = WorkOutsideRequest.StatusChoices.REJECTED
             wo_req.reviewed_by = request.user
             wo_req.reviewed_at = now
             wo_req.save(update_fields=["status", "reviewed_by", "reviewed_at", "updated_at"])
+            sync_notifications_on_work_outside_decision(wo_req, request.user)
             return Response(
                 {
                     "detail": "Work Outside request rejected.",
@@ -606,6 +666,7 @@ class OwnerEmployeeDayDetailView(APIView):
                 "today_ist": today_ist.isoformat(),
                 "retention_earliest_date": cutoff_date.isoformat(),
                 "within_retention_window": cutoff_date <= target_date <= today_ist,
+                "is_archived": is_month_archived(request.user.organization, target_date.year, target_date.month),
                 "is_future": target_date > today_ist,
                 "is_holiday": holiday is not None,
                 "holiday_title": holiday.title if holiday else None,
@@ -731,20 +792,46 @@ class OrganizationHolidayListCreateView(APIView):
         holiday_date = serializer.validated_data["holiday_date"]
         title = serializer.validated_data["title"]
 
-        if OrganizationHoliday.objects.filter(
-            organization=request.user.organization, holiday_date=holiday_date
-        ).exists():
-            return Response(
-                {"detail": "This date is already marked as an organization holiday."},
-                status=status.HTTP_409_CONFLICT,
+        with transaction.atomic():
+            acquire_month_attendance_lock(
+                request.user.organization_id,
+                holiday_date.year,
+                holiday_date.month,
             )
 
-        holiday = OrganizationHoliday.objects.create(
-            organization=request.user.organization,
-            holiday_date=holiday_date,
-            title=title,
-            created_by=request.user,
-        )
+            if is_month_archived(request.user.organization, holiday_date.year, holiday_date.month):
+                return Response(
+                    {
+                        "detail": (
+                            f"Attendance for {holiday_date.strftime('%B %Y')} has already been archived "
+                            "and emailed. Holidays for archived months cannot be modified."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if OrganizationHoliday.objects.filter(
+                organization=request.user.organization, holiday_date=holiday_date
+            ).exists():
+                return Response(
+                    {"detail": "This date is already marked as an organization holiday."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            try:
+                with transaction.atomic():
+                    holiday = OrganizationHoliday.objects.create(
+                        organization=request.user.organization,
+                        holiday_date=holiday_date,
+                        title=title,
+                        created_by=request.user,
+                    )
+            except IntegrityError:
+                return Response(
+                    {"detail": "This date is already marked as an organization holiday."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
         return Response(
             {"holiday": OrganizationHolidaySerializer(holiday).data},
             status=status.HTTP_201_CREATED,
@@ -757,10 +844,279 @@ class OrganizationHolidayDeleteView(APIView):
     permission_classes = [IsOwner]
 
     def delete(self, request, holiday_id):
-        holiday = get_object_or_404(
+        holiday_meta = get_object_or_404(
             OrganizationHoliday,
             pk=holiday_id,
             organization=request.user.organization,
         )
-        holiday.delete()
+        with transaction.atomic():
+            acquire_month_attendance_lock(
+                request.user.organization_id,
+                holiday_meta.holiday_date.year,
+                holiday_meta.holiday_date.month,
+            )
+            holiday = get_object_or_404(
+                OrganizationHoliday.objects.select_for_update(),
+                pk=holiday_id,
+                organization=request.user.organization,
+            )
+            if is_month_archived(request.user.organization, holiday.holiday_date.year, holiday.holiday_date.month):
+                return Response(
+                    {
+                        "detail": (
+                            f"Attendance for {holiday.holiday_date.strftime('%B %Y')} has already been archived "
+                            "and emailed. Holidays for archived months cannot be removed."
+                        )
+                    },
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            holiday.delete()
         return Response({"detail": "Holiday removed successfully."})
+
+
+class OwnerNotificationListView(APIView):
+    """Owner-only persistent notification feed scoped to recipient & organization."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        qs = (
+            OwnerNotification.objects.filter(
+                organization=request.user.organization,
+                recipient=request.user,
+            )
+            .select_related("work_outside_request")
+            .order_by("-created_at")[:50]
+        )
+        unread_count = OwnerNotification.objects.filter(
+            organization=request.user.organization,
+            recipient=request.user,
+            is_read=False,
+        ).count()
+        return Response(
+            {
+                "unread_count": unread_count,
+                "notifications": OwnerNotificationSerializer(qs, many=True).data,
+            }
+        )
+
+
+class OwnerNotificationUnreadCountView(APIView):
+    """Lightweight Owner-only polling endpoint returning unread notification count."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        unread_count = OwnerNotification.objects.filter(
+            organization=request.user.organization,
+            recipient=request.user,
+            is_read=False,
+        ).count()
+        return Response({"unread_count": unread_count})
+
+
+class OwnerNotificationMarkReadView(APIView):
+    """Owner-only endpoint to mark one notification as read."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, notification_id):
+        notif = get_object_or_404(
+            OwnerNotification,
+            pk=notification_id,
+            organization=request.user.organization,
+            recipient=request.user,
+        )
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = timezone.now()
+            notif.save(update_fields=["is_read", "read_at"])
+        return Response({"notification": OwnerNotificationSerializer(notif).data})
+
+
+class OwnerNotificationMarkAllReadView(APIView):
+    """Owner-only endpoint to mark all unread notifications as read."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        now = timezone.now()
+        updated = OwnerNotification.objects.filter(
+            organization=request.user.organization,
+            recipient=request.user,
+            is_read=False,
+        ).update(is_read=True, read_at=now)
+        return Response({"marked_read": updated, "unread_count": 0})
+
+
+class OwnerNotificationMarkHandledView(APIView):
+    """Owner-only endpoint to mark a notification as handled and read."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, notification_id):
+        notif = get_object_or_404(
+            OwnerNotification,
+            pk=notification_id,
+            organization=request.user.organization,
+            recipient=request.user,
+        )
+        now = timezone.now()
+        if not notif.is_handled:
+            notif.is_handled = True
+            notif.handled_at = now
+            notif.handled_by = request.user
+        if not notif.is_read:
+            notif.is_read = True
+            notif.read_at = now
+        notif.save(update_fields=["is_handled", "handled_at", "handled_by", "is_read", "read_at"])
+        return Response({"notification": OwnerNotificationSerializer(notif).data})
+
+
+class OwnerArchiveExportListView(APIView):
+    """Owner-only archive export history and email delivery/alert status."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        exports = AttendanceArchiveExport.objects.filter(
+            organization=request.user.organization
+        ).order_by("-report_year", "-report_month")
+        has_alerts = exports.filter(
+            email_status__in=[
+                AttendanceArchiveExport.EmailStatusChoices.FAILED,
+                AttendanceArchiveExport.EmailStatusChoices.MISSING_OR_UNVERIFIED,
+            ]
+        ).exists()
+        return Response(
+            {
+                "has_attention_required": has_alerts,
+                "archives": AttendanceArchiveExportSerializer(exports, many=True).data,
+            }
+        )
+
+
+class OwnerArchiveRetryEmailView(APIView):
+    """Owner-only manual retry of archive email delivery (and retention deletion if month is expired)."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request, archive_id):
+        export_obj = get_object_or_404(
+            AttendanceArchiveExport,
+            pk=archive_id,
+            organization=request.user.organization,
+        )
+
+        prev_status = export_obj.email_status
+        prev_deleted = export_obj.db_deleted
+
+        # Do not retry while the previous SMTP delivery outcome is uncertain.
+        # SMTP may have accepted the email before the connection failed.
+        # Retrying in this state could send the same archive more than once.
+        if prev_status == AttendanceArchiveExport.EmailStatusChoices.PROCESSING:
+            return Response(
+                {
+                    "detail": (
+                        "The previous email delivery outcome is uncertain. "
+                        "Check the Owner inbox and mail-provider logs before "
+                        "manually reconciling this archive. No duplicate email "
+                        "will be sent automatically."
+                    ),
+                    "archive": AttendanceArchiveExportSerializer(export_obj).data,
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        cutoff = get_retention_cutoff_date(get_ist_today())
+        month_start = datetime(export_obj.report_year, export_obj.report_month, 1).date()
+        is_expired = month_start < cutoff
+
+        updated = archive_month_for_organization(
+            organization=request.user.organization,
+            year=export_obj.report_year,
+            month=export_obj.report_month,
+            delete_after_archive=is_expired,
+        )
+        was_previously_sent = prev_status == AttendanceArchiveExport.EmailStatusChoices.SENT
+
+        if updated.email_status != AttendanceArchiveExport.EmailStatusChoices.SENT:
+            status_code = status.HTTP_400_BAD_REQUEST
+            detail = updated.failure_details or "Archive email delivery failed."
+        elif not updated.db_deleted and updated.failure_details:
+            status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+            if was_previously_sent:
+                detail = (
+                    f"Archive email was already sent previously to {updated.email_destination} "
+                    f"(no duplicate email sent), but attendance deletion failed: {updated.failure_details}"
+                )
+            else:
+                detail = (
+                    f"Archive email sent to {updated.email_destination}, "
+                    f"but attendance deletion failed: {updated.failure_details}"
+                )
+        elif was_previously_sent:
+            status_code = status.HTTP_200_OK
+            if not prev_deleted and updated.db_deleted:
+                detail = (
+                    f"Archive email was already sent previously to {updated.email_destination}; "
+                    "no duplicate email was sent and expired attendance data has now been deleted."
+                )
+            else:
+                detail = (
+                    f"Archive email was already sent previously to {updated.email_destination}; "
+                    "no duplicate email was sent."
+                )
+        else:
+            status_code = status.HTTP_200_OK
+            if updated.db_deleted:
+                detail = f"Archive email sent to {updated.email_destination} and expired attendance data deleted."
+            else:
+                detail = f"Archive email sent to {updated.email_destination}."
+
+        return Response(
+            {
+                "detail": detail,
+                "archive": AttendanceArchiveExportSerializer(updated).data,
+            },
+            status=status_code,
+        )
+
+
+class OrganizationAttendanceRuleView(APIView):
+    """Owner-only retrieval and update of organization-specific weekday double-deduction rules."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        rule_obj, _ = OrganizationAttendanceRule.objects.get_or_create(
+            organization=request.user.organization
+        )
+        return Response(OrganizationAttendanceRuleSerializer(rule_obj).data)
+
+    def _update(self, request):
+        serializer = OrganizationAttendanceRuleUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        updates = serializer.validated_data["rules"]
+
+        with transaction.atomic():
+            rule_obj, _ = OrganizationAttendanceRule.objects.select_for_update().get_or_create(
+                organization=request.user.organization
+            )
+            for day_field, rule_val in updates.items():
+                setattr(rule_obj, day_field, rule_val)
+            rule_obj.updated_by = request.user
+            rule_obj.save()
+
+        return Response(
+            {
+                "detail": "Attendance rules saved successfully.",
+                **OrganizationAttendanceRuleSerializer(rule_obj).data,
+            }
+        )
+
+    def put(self, request):
+        return self._update(request)
+
+    def patch(self, request):
+        return self._update(request)

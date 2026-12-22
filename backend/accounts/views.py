@@ -1,8 +1,13 @@
 """Views for Authentication, Device Binding, Organizations, Profile, and Employee Management."""
 
 import base64
+import hmac
 import io
+import secrets
+from datetime import timedelta
 import qrcode
+from django.conf import settings
+from django.core.mail import send_mail
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -11,20 +16,27 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from accounts.models import (
+    AppRelease,
     AuthSession,
     DeviceInstallation,
     Employee,
     Organization,
+    OrganizationEmailConfig,
     OrganizationLocation,
     OrganizationQR,
 )
 from accounts.permissions import IsOrganizationMember, IsOwner
 from accounts.serializers import (
+    AppReleaseCreateSerializer,
+    AppReleaseSerializer,
     EmployeeCreateSerializer,
     EmployeePasswordResetSerializer,
     EmployeeSerializer,
     EmployeeUpdateSerializer,
     LoginSerializer,
+    OrganizationEmailConfigSerializer,
+    OrganizationEmailUpdateSerializer,
+    OrganizationEmailVerifySerializer,
     OrganizationLocationSerializer,
     OrganizationLoginEmployeeSerializer,
     OrganizationQRSerializer,
@@ -419,3 +431,272 @@ class OrganizationQRRegenerateView(APIView):
                 "qr_image_base64": _render_qr_base64(qr_obj.qr_token),
             }
         )
+
+
+class OrganizationEmailView(APIView):
+    """Owner-only retrieval and configuration of the organization's Attendance Report Email."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        cfg, _ = OrganizationEmailConfig.objects.get_or_create(organization=request.user.organization)
+        return Response({"email_config": OrganizationEmailConfigSerializer(cfg).data})
+
+    def put(self, request):
+        serializer = OrganizationEmailUpdateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        new_email = serializer.validated_data["email"]
+
+        cfg, _ = OrganizationEmailConfig.objects.get_or_create(organization=request.user.organization)
+        if cfg.email != new_email:
+            cfg.email = new_email
+            cfg.is_verified = False
+            cfg.verified_at = None
+            cfg.verification_code_hash = ""
+            cfg.verification_expires_at = None
+            cfg.verification_attempts = 0
+        cfg.updated_by = request.user
+        cfg.save()
+
+        return Response(
+            {
+                "detail": (
+                    "Email saved. Verification pending — request a verification code to verify this address."
+                    if not cfg.is_verified
+                    else "Email configuration unchanged and verified."
+                ),
+                "email_config": OrganizationEmailConfigSerializer(cfg).data,
+            }
+        )
+
+
+class OrganizationEmailRequestVerificationView(APIView):
+    """Owner-only endpoint that sends a 6-digit OTP to verify the organization email."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        if not cfg or not cfg.email:
+            return Response(
+                {"detail": "Please configure an email address before requesting verification."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        otp = f"{secrets.randbelow(1_000_000):06d}"
+        cfg.verification_code_hash = OrganizationEmailConfig.hash_otp(otp)
+        cfg.verification_expires_at = timezone.now() + timedelta(minutes=15)
+        cfg.verification_attempts = 0
+        cfg.is_verified = False
+        cfg.verified_at = None
+        cfg.save(
+            update_fields=[
+                "verification_code_hash",
+                "verification_expires_at",
+                "verification_attempts",
+                "is_verified",
+                "verified_at",
+                "updated_at",
+            ]
+        )
+
+        try:
+            send_mail(
+                subject=f"DMS Email Verification Code ({request.user.organization.name})",
+                message=(
+                    f"Hello {request.user.name},\n\n"
+                    f"Your DMS Attendance Report Email verification code is: {otp}\n\n"
+                    "This code expires in 15 minutes. If you did not request this, ignore this email."
+                ),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[cfg.email],
+                fail_silently=False,
+            )
+        except Exception:
+            return Response(
+                {"detail": "Failed to send verification email. Check SMTP configuration and try again."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        return Response(
+            {
+                "detail": f"Verification code sent to {cfg.email}.",
+                "email_config": OrganizationEmailConfigSerializer(cfg).data,
+            }
+        )
+
+
+class OrganizationEmailVerifyView(APIView):
+    """Owner-only OTP verification for the organization's Attendance Report Email."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        serializer = OrganizationEmailVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        otp = serializer.validated_data["otp"]
+
+        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        if not cfg or not cfg.email or not cfg.verification_code_hash:
+            return Response(
+                {"detail": "No pending email verification request found. Request a new verification code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if cfg.verification_attempts >= 5:
+            return Response(
+                {"detail": "Too many failed verification attempts. Please request a new code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if not cfg.verification_expires_at or timezone.now() > cfg.verification_expires_at:
+            return Response(
+                {"detail": "Verification code has expired. Please request a new code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        expected_hash = cfg.verification_code_hash
+        provided_hash = OrganizationEmailConfig.hash_otp(otp)
+        if not hmac.compare_digest(expected_hash, provided_hash):
+            cfg.verification_attempts += 1
+            cfg.save(update_fields=["verification_attempts", "updated_at"])
+            return Response(
+                {"detail": "Invalid verification code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        cfg.is_verified = True
+        cfg.verified_at = timezone.now()
+        cfg.verification_code_hash = ""
+        cfg.verification_expires_at = None
+        cfg.verification_attempts = 0
+        cfg.updated_by = request.user
+        cfg.save()
+
+        return Response(
+            {
+                "detail": "Email verified successfully.",
+                "email_config": OrganizationEmailConfigSerializer(cfg).data,
+            }
+        )
+
+
+class OrganizationEmailTestView(APIView):
+    """Owner-only test email sender for verified organization email addresses."""
+
+    permission_classes = [IsOwner]
+
+    def post(self, request):
+        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        if not cfg or not cfg.email:
+            return Response(
+                {"detail": "No Attendance Report Email is configured."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if not cfg.is_verified:
+            return Response(
+                {"detail": "Please verify the email address before sending a test email."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            send_mail(
+                subject=f"DMS Test Email ({request.user.organization.name})",
+                message=(
+                    f"This is a test message confirming that {cfg.email} is verified and ready "
+                    f"to receive monthly attendance Excel archives for {request.user.organization.name}."
+                ),
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[cfg.email],
+                fail_silently=False,
+            )
+        except Exception:
+            return Response(
+                {"detail": "Failed to send test email. Check SMTP settings."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        return Response({"detail": f"Test email sent successfully to {cfg.email}."})
+
+
+class AppVersionCheckView(APIView):
+    """Authenticated app update check comparing installed versionCode against latest active AppRelease."""
+
+    permission_classes = [IsOrganizationMember]
+
+    def get(self, request):
+        raw_code = request.query_params.get("current_version_code", "0").strip()
+        current_code = int(raw_code) if raw_code.isdigit() else 0
+
+        latest = AppRelease.objects.filter(is_active=True).order_by("-version_code").first()
+        if not latest:
+            return Response(
+                {
+                    "current_version_code": current_code,
+                    "update_available": False,
+                    "is_mandatory": False,
+                    "latest_release": None,
+                }
+            )
+
+        update_available = latest.version_code > current_code
+        is_mandatory = update_available and (
+            latest.is_mandatory or current_code < latest.minimum_supported_version_code
+        )
+        return Response(
+            {
+                "current_version_code": current_code,
+                "update_available": update_available,
+                "is_mandatory": is_mandatory,
+                "latest_release": AppReleaseSerializer(latest).data,
+            }
+        )
+
+
+class AppReleaseListCreateView(APIView):
+    """Owner-only management of published Android APK releases."""
+
+    permission_classes = [IsOwner]
+
+    def get(self, request):
+        releases = AppRelease.objects.all().order_by("-version_code")[:20]
+        return Response({"releases": AppReleaseSerializer(releases, many=True).data})
+
+    def post(self, request):
+        serializer = AppReleaseCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        d = serializer.validated_data
+        release = AppRelease.objects.create(
+            version_name=d["version_name"].strip(),
+            version_code=d["version_code"],
+            minimum_supported_version_code=d["minimum_supported_version_code"],
+            apk_url=d["apk_url"].strip(),
+            apk_sha256=d["apk_sha256"],
+            release_notes=d["release_notes"].strip(),
+            is_mandatory=d["is_mandatory"],
+            is_active=d["is_active"],
+            created_by=request.user,
+        )
+        return Response(
+            {"release": AppReleaseSerializer(release).data},
+            status=status.HTTP_201_CREATED,
+        )
+
+
+class AppReleaseDetailUpdateView(APIView):
+    """Owner-only toggle/update of an existing APK release."""
+
+    permission_classes = [IsOwner]
+
+    def patch(self, request, release_id):
+        release = get_object_or_404(AppRelease, pk=release_id)
+        for field in ("is_active", "is_mandatory", "release_notes", "minimum_supported_version_code", "apk_url"):
+            if field in request.data:
+                setattr(release, field, request.data[field])
+        if release.minimum_supported_version_code > release.version_code:
+            return Response(
+                {"detail": "minimum_supported_version_code cannot exceed version_code."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        release.save()
+        return Response({"release": AppReleaseSerializer(release).data})
