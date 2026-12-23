@@ -1,3 +1,4 @@
+
 """Views for Authentication, Device Binding, Organizations, Profile, and Employee Management."""
 
 import base64
@@ -5,6 +6,7 @@ import hmac
 import io
 import secrets
 from datetime import timedelta
+
 import qrcode
 from django.conf import settings
 from django.core.mail import send_mail
@@ -52,7 +54,11 @@ class OrganizationListView(APIView):
 
     def get(self, request):
         orgs = Organization.objects.filter(is_active=True).order_by("name")
-        serializer = OrganizationSerializer(orgs, many=True, context={"request": request})
+        serializer = OrganizationSerializer(
+            orgs,
+            many=True,
+            context={"request": request},
+        )
         return Response({"organizations": serializer.data})
 
 
@@ -63,19 +69,34 @@ class OrganizationEmployeesForLoginView(APIView):
     authentication_classes = []
 
     def get(self, request, org_id):
-        org = get_object_or_404(Organization, pk=org_id, is_active=True)
-        employees = Employee.objects.filter(organization=org, is_active=True).order_by("name")
-        serializer = OrganizationLoginEmployeeSerializer(employees, many=True)
+        org = get_object_or_404(
+            Organization,
+            pk=org_id,
+            is_active=True,
+        )
+        employees = Employee.objects.filter(
+            organization=org,
+            is_active=True,
+        ).order_by("name")
+
+        serializer = OrganizationLoginEmployeeSerializer(
+            employees,
+            many=True,
+        )
+
         return Response(
             {
-                "organization": OrganizationSerializer(org, context={"request": request}).data,
+                "organization": OrganizationSerializer(
+                    org,
+                    context={"request": request},
+                ).data,
                 "employees": serializer.data,
             }
         )
 
 
 class LoginView(APIView):
-    """Authenticates employee, binds device installation, and enforces single active session."""
+    """Authenticates employees and applies role-specific device session policies."""
 
     permission_classes = [permissions.AllowAny]
     authentication_classes = []
@@ -85,7 +106,12 @@ class LoginView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        org = get_object_or_404(Organization, pk=data["organization_id"], is_active=True)
+        org = get_object_or_404(
+            Organization,
+            pk=data["organization_id"],
+            is_active=True,
+        )
+
         employee = get_object_or_404(
             Employee,
             pk=data["employee_id"],
@@ -95,8 +121,11 @@ class LoginView(APIView):
 
         installation_uuid = data["installation_uuid"]
 
-        # Verify password before revealing session binding state? Wait: check binding first if device is already bound.
-        existing_binding = DeviceInstallation.objects.filter(installation_uuid=installation_uuid).first()
+        # Prevent one installation from being used to switch between accounts.
+        existing_binding = DeviceInstallation.objects.filter(
+            installation_uuid=installation_uuid,
+        ).first()
+
         if existing_binding and existing_binding.employee_id != employee.id:
             return Response(
                 {
@@ -109,49 +138,108 @@ class LoginView(APIView):
             )
 
         if not employee.check_password(data["password"]):
-            return Response({"detail": "Invalid password."}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response(
+                {"detail": "Invalid password."},
+                status=status.HTTP_401_UNAUTHORIZED,
+            )
 
         with transaction.atomic():
-            # Lock the employee row to prevent concurrent login races from Phone A and Phone B
-            locked_employee = Employee.objects.select_for_update().get(pk=employee.pk)
+            # Serialize login attempts for this employee.
+            locked_employee = Employee.objects.select_for_update().get(
+                pk=employee.pk,
+            )
 
-            # Deactivate any naturally expired sessions first
             now = timezone.now()
+
+            # Recheck the installation binding inside the transaction.
+            existing_binding = DeviceInstallation.objects.filter(
+                installation_uuid=installation_uuid,
+            ).first()
+
+            if (
+                existing_binding
+                and existing_binding.employee_id != locked_employee.id
+            ):
+                return Response(
+                    {
+                        "detail": (
+                            "This device installation is already bound to another employee account. "
+                            "Account switching is not allowed on the same installation."
+                        )
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+            # Deactivate naturally expired sessions first.
             AuthSession.objects.filter(
                 employee=locked_employee,
                 is_active=True,
                 expires_at__lte=now,
-            ).update(is_active=False, logged_out_at=now)
-
-            # Check if there is an active session on ANOTHER device installation
-            other_active = (
-                AuthSession.objects.select_related("device_installation")
-                .filter(employee=locked_employee, is_active=True)
-                .exclude(device_installation__installation_uuid=installation_uuid)
-                .first()
+            ).update(
+                is_active=False,
+                logged_out_at=now,
             )
-            if other_active is not None:
-                if locked_employee.is_owner:
-                    msg = (
-                        "This Owner account already has an active session on another device or previous app installation. "
-                        "If you reinstalled the app or cleared app data, contact your system administrator "
-                        "to run the Owner device recovery procedure."
-                    )
-                else:
-                    msg = (
-                        "This account already has an active session on another device or previous app installation. "
-                        "Only one active session per account is permitted. "
-                        "Ask your Organization Owner to reset your device binding in Employee Management."
-                    )
-                return Response(
-                    {
-                        "detail": msg,
-                        "code": "ACTIVE_SESSION_EXISTS",
-                    },
-                    status=status.HTTP_409_CONFLICT,
+
+            if locked_employee.is_owner:
+                # OWNER POLICY:
+                # A successful login replaces every previous active Owner session.
+                AuthSession.objects.filter(
+                    employee=locked_employee,
+                    is_active=True,
+                ).update(
+                    is_active=False,
+                    logged_out_at=now,
                 )
 
-            # Bind or refresh device installation
+                # Release previous device installations, retaining the
+                # installation currently being used for this login.
+                # SET_NULL preserves the historical AuthSession records.
+                DeviceInstallation.objects.filter(
+                    employee=locked_employee,
+                ).exclude(
+                    installation_uuid=installation_uuid,
+                ).delete()
+
+            else:
+                # EMPLOYEE / COMPUTER_OPERATOR POLICY:
+                # Continue allowing only one active device installation.
+                other_active = (
+                    AuthSession.objects.select_related("device_installation")
+                    .filter(
+                        employee=locked_employee,
+                        is_active=True,
+                    )
+                    .exclude(
+                        device_installation__installation_uuid=installation_uuid,
+                    )
+                    .first()
+                )
+
+                # An active session without a device binding is also treated
+                # as a conflicting session.
+                if other_active is None:
+                    other_active = AuthSession.objects.filter(
+                        employee=locked_employee,
+                        is_active=True,
+                        device_installation__isnull=True,
+                    ).first()
+
+                if other_active is not None:
+                    return Response(
+                        {
+                            "detail": (
+                                "This account already has an active session on another "
+                                "device or previous app installation. "
+                                "Only one active session per account is permitted. "
+                                "Ask your Organization Owner to reset your device "
+                                "binding in Employee Management."
+                            ),
+                            "code": "ACTIVE_SESSION_EXISTS",
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+            # Bind or refresh the installation used for this login.
             installation, _ = DeviceInstallation.objects.update_or_create(
                 installation_uuid=installation_uuid,
                 defaults={
@@ -161,21 +249,33 @@ class LoginView(APIView):
                 },
             )
 
-            # Deactivate any prior active sessions for this same installation (e.g., after swipe-away re-login)
+            # Rotate any previous session belonging to this same installation.
             AuthSession.objects.filter(
                 employee=locked_employee,
                 device_installation=installation,
                 is_active=True,
-            ).update(is_active=False, logged_out_at=now)
+            ).update(
+                is_active=False,
+                logged_out_at=now,
+            )
 
-            session, raw_token = AuthSession.create_session(locked_employee, installation)
+            session, raw_token = AuthSession.create_session(
+                locked_employee,
+                installation,
+            )
 
         return Response(
             {
                 "token": raw_token,
                 "expires_at": session.expires_at,
-                "employee": EmployeeSerializer(locked_employee, context={"request": request}).data,
-                "organization": OrganizationSerializer(org, context={"request": request}).data,
+                "employee": EmployeeSerializer(
+                    locked_employee,
+                    context={"request": request},
+                ).data,
+                "organization": OrganizationSerializer(
+                    org,
+                    context={"request": request},
+                ).data,
             },
             status=status.HTTP_200_OK,
         )
@@ -191,9 +291,13 @@ class SessionValidateView(APIView):
             {
                 "valid": True,
                 "expires_at": request.auth_session.expires_at,
-                "employee": EmployeeSerializer(request.user, context={"request": request}).data,
+                "employee": EmployeeSerializer(
+                    request.user,
+                    context={"request": request},
+                ).data,
                 "organization": OrganizationSerializer(
-                    request.user.organization, context={"request": request}
+                    request.user.organization,
+                    context={"request": request},
                 ).data,
             }
         )
@@ -222,7 +326,8 @@ class ProfileView(APIView):
             "employee": EmployeeSerializer(user).data,
             "organization": OrganizationSerializer(user.organization).data,
         }
-        # Include monthly summary in Profile for Employee & Computer Operator
+
+        # Include monthly summary in Profile for Employee & Computer Operator.
         if not user.is_owner:
             now_ist = timezone.localtime(timezone.now())
             data["monthly_attendance_summary"] = get_monthly_attendance_summary(
@@ -230,6 +335,7 @@ class ProfileView(APIView):
                 year=now_ist.year,
                 month=now_ist.month,
             )
+
         return Response(data)
 
 
@@ -239,8 +345,16 @@ class EmployeeListCreateView(APIView):
     permission_classes = [IsOwner]
 
     def get(self, request):
-        employees = Employee.objects.filter(organization=request.user.organization).order_by("name")
-        serializer = EmployeeSerializer(employees, many=True, context={"request": request})
+        employees = Employee.objects.filter(
+            organization=request.user.organization,
+        ).order_by("name")
+
+        serializer = EmployeeSerializer(
+            employees,
+            many=True,
+            context={"request": request},
+        )
+
         return Response({"employees": serializer.data})
 
     def post(self, request):
@@ -250,8 +364,14 @@ class EmployeeListCreateView(APIView):
         )
         serializer.is_valid(raise_exception=True)
         employee = serializer.save()
+
         return Response(
-            {"employee": EmployeeSerializer(employee, context={"request": request}).data},
+            {
+                "employee": EmployeeSerializer(
+                    employee,
+                    context={"request": request},
+                ).data
+            },
             status=status.HTTP_201_CREATED,
         )
 
@@ -262,11 +382,28 @@ class EmployeeDetailUpdateView(APIView):
     permission_classes = [IsOwner]
 
     def get(self, request, employee_id):
-        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
-        return Response({"employee": EmployeeSerializer(employee, context={"request": request}).data})
+        employee = get_object_or_404(
+            Employee,
+            pk=employee_id,
+            organization=request.user.organization,
+        )
+
+        return Response(
+            {
+                "employee": EmployeeSerializer(
+                    employee,
+                    context={"request": request},
+                ).data
+            }
+        )
 
     def patch(self, request, employee_id):
-        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        employee = get_object_or_404(
+            Employee,
+            pk=employee_id,
+            organization=request.user.organization,
+        )
+
         serializer = EmployeeUpdateSerializer(
             data=request.data,
             context={"employee": employee},
@@ -274,14 +411,24 @@ class EmployeeDetailUpdateView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.update(employee, serializer.validated_data)
 
-        # If employee deactivated, revoke active sessions immediately
+        # If employee deactivated, revoke active sessions immediately.
         if not employee.is_active:
-            AuthSession.objects.filter(employee=employee, is_active=True).update(
+            AuthSession.objects.filter(
+                employee=employee,
+                is_active=True,
+            ).update(
                 is_active=False,
                 logged_out_at=timezone.now(),
             )
 
-        return Response({"employee": EmployeeSerializer(employee, context={"request": request}).data})
+        return Response(
+            {
+                "employee": EmployeeSerializer(
+                    employee,
+                    context={"request": request},
+                ).data
+            }
+        )
 
 
 class EmployeePasswordResetView(APIView):
@@ -290,16 +437,24 @@ class EmployeePasswordResetView(APIView):
     permission_classes = [IsOwner]
 
     def post(self, request, employee_id):
-        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        employee = get_object_or_404(
+            Employee,
+            pk=employee_id,
+            organization=request.user.organization,
+        )
+
         serializer = EmployeePasswordResetSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         employee.set_password(serializer.validated_data["password"])
         employee.save(update_fields=["password", "updated_at"])
 
-        # Force re-login on password change if not resetting own current session
+        # Force re-login on password change if not resetting own current session.
         if employee.pk != request.user.pk:
-            AuthSession.objects.filter(employee=employee, is_active=True).update(
+            AuthSession.objects.filter(
+                employee=employee,
+                is_active=True,
+            ).update(
                 is_active=False,
                 logged_out_at=timezone.now(),
             )
@@ -313,7 +468,12 @@ class EmployeeDeviceResetView(APIView):
     permission_classes = [IsOwner]
 
     def post(self, request, employee_id):
-        employee = get_object_or_404(Employee, pk=employee_id, organization=request.user.organization)
+        employee = get_object_or_404(
+            Employee,
+            pk=employee_id,
+            organization=request.user.organization,
+        )
+
         if employee.pk == request.user.pk:
             return Response(
                 {
@@ -328,11 +488,18 @@ class EmployeeDeviceResetView(APIView):
         with transaction.atomic():
             locked = Employee.objects.select_for_update().get(pk=employee.pk)
             now = timezone.now()
-            sessions_revoked = AuthSession.objects.filter(employee=locked, is_active=True).update(
+
+            sessions_revoked = AuthSession.objects.filter(
+                employee=locked,
+                is_active=True,
+            ).update(
                 is_active=False,
                 logged_out_at=now,
             )
-            devices_released, _ = DeviceInstallation.objects.filter(employee=locked).delete()
+
+            devices_released, _ = DeviceInstallation.objects.filter(
+                employee=locked,
+            ).delete()
 
         return Response(
             {
@@ -352,15 +519,28 @@ class OrganizationLocationView(APIView):
     permission_classes = [IsOwner]
 
     def get(self, request):
-        location = OrganizationLocation.objects.filter(organization=request.user.organization).first()
+        location = OrganizationLocation.objects.filter(
+            organization=request.user.organization,
+        ).first()
+
         if not location:
             return Response({"location": None})
-        return Response({"location": OrganizationLocationSerializer(location).data})
+
+        return Response(
+            {"location": OrganizationLocationSerializer(location).data}
+        )
 
     def put(self, request):
-        existing = OrganizationLocation.objects.filter(organization=request.user.organization).first()
-        serializer = OrganizationLocationSerializer(instance=existing, data=request.data)
+        existing = OrganizationLocation.objects.filter(
+            organization=request.user.organization,
+        ).first()
+
+        serializer = OrganizationLocationSerializer(
+            instance=existing,
+            data=request.data,
+        )
         serializer.is_valid(raise_exception=True)
+
         location, _ = OrganizationLocation.objects.update_or_create(
             organization=request.user.organization,
             defaults={
@@ -370,6 +550,7 @@ class OrganizationLocationView(APIView):
                 "updated_by": request.user,
             },
         )
+
         return Response(
             {
                 "detail": "Organization location updated successfully.",
@@ -382,9 +563,11 @@ def _render_qr_base64(token: str) -> str:
     qr = qrcode.QRCode(version=1, box_size=8, border=2)
     qr.add_data(token)
     qr.make(fit=True)
+
     img = qr.make_image(fill_color="black", back_color="white")
     buffer = io.BytesIO()
     img.save(buffer, format="PNG")
+
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -397,10 +580,13 @@ class OrganizationQRView(APIView):
         qr_obj, created = OrganizationQR.objects.get_or_create(
             organization=request.user.organization,
             defaults={
-                "qr_token": OrganizationQR.generate_token(request.user.organization_id),
+                "qr_token": OrganizationQR.generate_token(
+                    request.user.organization_id
+                ),
                 "regenerated_by": request.user,
             },
         )
+
         return Response(
             {
                 "qr": OrganizationQRSerializer(qr_obj).data,
@@ -418,12 +604,16 @@ class OrganizationQRRegenerateView(APIView):
         qr_obj, created = OrganizationQR.objects.get_or_create(
             organization=request.user.organization,
             defaults={
-                "qr_token": OrganizationQR.generate_token(request.user.organization_id),
+                "qr_token": OrganizationQR.generate_token(
+                    request.user.organization_id
+                ),
                 "regenerated_by": request.user,
             },
         )
+
         if not created:
             qr_obj.regenerate(user=request.user)
+
         return Response(
             {
                 "detail": "Organization QR code regenerated.",
@@ -439,15 +629,23 @@ class OrganizationEmailView(APIView):
     permission_classes = [IsOwner]
 
     def get(self, request):
-        cfg, _ = OrganizationEmailConfig.objects.get_or_create(organization=request.user.organization)
-        return Response({"email_config": OrganizationEmailConfigSerializer(cfg).data})
+        cfg, _ = OrganizationEmailConfig.objects.get_or_create(
+            organization=request.user.organization,
+        )
+
+        return Response(
+            {"email_config": OrganizationEmailConfigSerializer(cfg).data}
+        )
 
     def put(self, request):
         serializer = OrganizationEmailUpdateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         new_email = serializer.validated_data["email"]
 
-        cfg, _ = OrganizationEmailConfig.objects.get_or_create(organization=request.user.organization)
+        cfg, _ = OrganizationEmailConfig.objects.get_or_create(
+            organization=request.user.organization,
+        )
+
         if cfg.email != new_email:
             cfg.email = new_email
             cfg.is_verified = False
@@ -455,6 +653,7 @@ class OrganizationEmailView(APIView):
             cfg.verification_code_hash = ""
             cfg.verification_expires_at = None
             cfg.verification_attempts = 0
+
         cfg.updated_by = request.user
         cfg.save()
 
@@ -476,10 +675,17 @@ class OrganizationEmailRequestVerificationView(APIView):
     permission_classes = [IsOwner]
 
     def post(self, request):
-        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        cfg = OrganizationEmailConfig.objects.filter(
+            organization=request.user.organization,
+        ).first()
+
         if not cfg or not cfg.email:
             return Response(
-                {"detail": "Please configure an email address before requesting verification."},
+                {
+                    "detail": (
+                        "Please configure an email address before requesting verification."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -489,6 +695,7 @@ class OrganizationEmailRequestVerificationView(APIView):
         cfg.verification_attempts = 0
         cfg.is_verified = False
         cfg.verified_at = None
+
         cfg.save(
             update_fields=[
                 "verification_code_hash",
@@ -514,7 +721,12 @@ class OrganizationEmailRequestVerificationView(APIView):
             )
         except Exception:
             return Response(
-                {"detail": "Failed to send verification email. Check SMTP configuration and try again."},
+                {
+                    "detail": (
+                        "Failed to send verification email. "
+                        "Check SMTP configuration and try again."
+                    )
+                },
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
@@ -536,30 +748,55 @@ class OrganizationEmailVerifyView(APIView):
         serializer.is_valid(raise_exception=True)
         otp = serializer.validated_data["otp"]
 
-        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        cfg = OrganizationEmailConfig.objects.filter(
+            organization=request.user.organization,
+        ).first()
+
         if not cfg or not cfg.email or not cfg.verification_code_hash:
             return Response(
-                {"detail": "No pending email verification request found. Request a new verification code."},
+                {
+                    "detail": (
+                        "No pending email verification request found. "
+                        "Request a new verification code."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         if cfg.verification_attempts >= 5:
             return Response(
-                {"detail": "Too many failed verification attempts. Please request a new code."},
+                {
+                    "detail": (
+                        "Too many failed verification attempts. "
+                        "Please request a new code."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        if not cfg.verification_expires_at or timezone.now() > cfg.verification_expires_at:
+        if (
+            not cfg.verification_expires_at
+            or timezone.now() > cfg.verification_expires_at
+        ):
             return Response(
-                {"detail": "Verification code has expired. Please request a new code."},
+                {
+                    "detail": (
+                        "Verification code has expired. "
+                        "Please request a new code."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
         expected_hash = cfg.verification_code_hash
         provided_hash = OrganizationEmailConfig.hash_otp(otp)
+
         if not hmac.compare_digest(expected_hash, provided_hash):
             cfg.verification_attempts += 1
-            cfg.save(update_fields=["verification_attempts", "updated_at"])
+            cfg.save(
+                update_fields=["verification_attempts", "updated_at"]
+            )
+
             return Response(
                 {"detail": "Invalid verification code."},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -587,15 +824,23 @@ class OrganizationEmailTestView(APIView):
     permission_classes = [IsOwner]
 
     def post(self, request):
-        cfg = OrganizationEmailConfig.objects.filter(organization=request.user.organization).first()
+        cfg = OrganizationEmailConfig.objects.filter(
+            organization=request.user.organization,
+        ).first()
+
         if not cfg or not cfg.email:
             return Response(
                 {"detail": "No Attendance Report Email is configured."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
         if not cfg.is_verified:
             return Response(
-                {"detail": "Please verify the email address before sending a test email."},
+                {
+                    "detail": (
+                        "Please verify the email address before sending a test email."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -616,7 +861,9 @@ class OrganizationEmailTestView(APIView):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
-        return Response({"detail": f"Test email sent successfully to {cfg.email}."})
+        return Response(
+            {"detail": f"Test email sent successfully to {cfg.email}."}
+        )
 
 
 class AppVersionCheckView(APIView):
@@ -625,10 +872,17 @@ class AppVersionCheckView(APIView):
     permission_classes = [IsOrganizationMember]
 
     def get(self, request):
-        raw_code = request.query_params.get("current_version_code", "0").strip()
+        raw_code = request.query_params.get(
+            "current_version_code",
+            "0",
+        ).strip()
+
         current_code = int(raw_code) if raw_code.isdigit() else 0
 
-        latest = AppRelease.objects.filter(is_active=True).order_by("-version_code").first()
+        latest = AppRelease.objects.filter(
+            is_active=True,
+        ).order_by("-version_code").first()
+
         if not latest:
             return Response(
                 {
@@ -641,8 +895,10 @@ class AppVersionCheckView(APIView):
 
         update_available = latest.version_code > current_code
         is_mandatory = update_available and (
-            latest.is_mandatory or current_code < latest.minimum_supported_version_code
+            latest.is_mandatory
+            or current_code < latest.minimum_supported_version_code
         )
+
         return Response(
             {
                 "current_version_code": current_code,
@@ -660,12 +916,16 @@ class AppReleaseListCreateView(APIView):
 
     def get(self, request):
         releases = AppRelease.objects.all().order_by("-version_code")[:20]
-        return Response({"releases": AppReleaseSerializer(releases, many=True).data})
+
+        return Response(
+            {"releases": AppReleaseSerializer(releases, many=True).data}
+        )
 
     def post(self, request):
         serializer = AppReleaseCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         d = serializer.validated_data
+
         release = AppRelease.objects.create(
             version_name=d["version_name"].strip(),
             version_code=d["version_code"],
@@ -677,6 +937,7 @@ class AppReleaseListCreateView(APIView):
             is_active=d["is_active"],
             created_by=request.user,
         )
+
         return Response(
             {"release": AppReleaseSerializer(release).data},
             status=status.HTTP_201_CREATED,
@@ -690,13 +951,32 @@ class AppReleaseDetailUpdateView(APIView):
 
     def patch(self, request, release_id):
         release = get_object_or_404(AppRelease, pk=release_id)
-        for field in ("is_active", "is_mandatory", "release_notes", "minimum_supported_version_code", "apk_url"):
+
+        for field in (
+            "is_active",
+            "is_mandatory",
+            "release_notes",
+            "minimum_supported_version_code",
+            "apk_url",
+        ):
             if field in request.data:
                 setattr(release, field, request.data[field])
-        if release.minimum_supported_version_code > release.version_code:
+
+        if (
+            release.minimum_supported_version_code
+            > release.version_code
+        ):
             return Response(
-                {"detail": "minimum_supported_version_code cannot exceed version_code."},
+                {
+                    "detail": (
+                        "minimum_supported_version_code cannot exceed version_code."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
         release.save()
-        return Response({"release": AppReleaseSerializer(release).data})
+
+        return Response(
+            {"release": AppReleaseSerializer(release).data}
+        )

@@ -1,8 +1,10 @@
+
 """Accounts, Organizations, Device Binding, and Single-Session Models."""
 
 import hashlib
 import secrets
 from datetime import timedelta
+
 from django.conf import settings
 from django.contrib.auth.base_user import AbstractBaseUser, BaseUserManager
 from django.contrib.auth.models import PermissionsMixin
@@ -230,7 +232,7 @@ class DeviceInstallation(models.Model):
 
 
 class AuthSession(models.Model):
-    """Tracks the single active authentication session for an employee."""
+    """Tracks authentication sessions for an employee."""
 
     employee = models.ForeignKey(
         Employee,
@@ -244,7 +246,9 @@ class AuthSession(models.Model):
     )
     device_installation = models.ForeignKey(
         DeviceInstallation,
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="sessions",
     )
     token_hash = models.CharField(max_length=64, unique=True, db_index=True)
