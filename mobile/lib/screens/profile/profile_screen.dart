@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
-import 'organization_email_screen.dart';
 import '../../core/theme/app_theme.dart';
 import '../../models/models.dart';
 import '../../providers/auth_provider.dart';
@@ -71,10 +70,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
   /// Read-only Owner Profile Page with Owner-only Organization & Employee tools:
   /// 1. My Profile (Read-only)
   /// 2. Employee Management
-  /// 3. Organization Email
-  /// 4. Attendance Rules
-  /// 5. View Organization QR Code
-  /// 6. Update Organization Location
+  /// 3. Attendance Rules
+  /// 4. View Organization QR Code
+  /// 5. Update Organization Location
   Widget _buildOwnerProfile(Employee user, Organization? org) {
     return Scaffold(
       appBar: const OrgAppBar(subtitle: 'Profile'),
@@ -174,32 +172,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
               ),
             ),
 
-            const SizedBox(height: 10),
-
-            // Option 3: Organization Email
-            Card(
-              child: ListTile(
-                leading: const CircleAvatar(
-                  backgroundColor: Color(0xFFEFF6FF),
-                  child: Icon(Icons.email_outlined, color: AppTheme.primary),
-                ),
-                title: const Text(
-                  'Organization Email',
-                  style: TextStyle(fontWeight: FontWeight.w700),
-                ),
-                subtitle: const Text(
-                  'Configure and verify attendance report email',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () => Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => const OrganizationEmailScreen(),
-                  ),
-                ),
-              ),
-            ),
-
             const SizedBox(height: 18),
 
             const Text(
@@ -213,7 +185,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
             const SizedBox(height: 8),
 
-            // Option 4: Attendance Rules (Owner only)
+            // Option 3: Attendance Rules (Owner only)
             Card(
               child: ListTile(
                 leading: const CircleAvatar(
@@ -239,7 +211,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
             const SizedBox(height: 10),
 
-            // Option 5: View Organization QR Code (Owner only)
+            // Option 4: View Organization QR Code (Owner only)
             Card(
               child: ListTile(
                 leading: const CircleAvatar(
@@ -263,7 +235,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
             const SizedBox(height: 10),
 
-            // Option 6: Update Organization Location
+            // Option 5: Update Organization Location
             Card(
               child: ListTile(
                 leading: const CircleAvatar(

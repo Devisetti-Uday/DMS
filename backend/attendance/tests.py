@@ -1,34 +1,20 @@
 
 """Tests for Attendance location/QR checks, fixed sequence rules, Work Outside, Holidays, Auto-Absence & Reports."""
 
-import io
-from datetime import date, datetime, time, timedelta
-from decimal import Decimal
-from unittest.mock import patch
+from datetime import date, datetime, timedelta
 from unittest import skipUnless
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from django.core import mail
-from django.core.management import call_command
+from django.core.management import CommandError, call_command
 from django.db import connection, transaction
-from django.test import TestCase, TransactionTestCase, override_settings
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
-from openpyxl import load_workbook
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from accounts.models import Employee, Organization, OrganizationEmailConfig, OrganizationLocation, OrganizationQR
-from attendance.archival_service import archive_and_purge_expired_attendance, archive_month_for_organization
-from attendance.excel_archive import (
-    SHEET_AUDITS,
-    SHEET_DAILY,
-    SHEET_OUTSIDE,
-    SHEET_SUMMARY,
-    generate_monthly_attendance_workbook,
-    validate_monthly_attendance_workbook,
-)
+from accounts.models import Employee, Organization, OrganizationLocation, OrganizationQR
 from attendance.models import (
-    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
@@ -39,12 +25,10 @@ from attendance.models import (
     WorkOutsideRequest,
 )
 from attendance.services import (
-    ArchivedMonthError,
     get_ist_today,
     get_retention_cutoff_date,
     process_auto_absence,
     purge_expired_attendance,
-    record_official_attendance_event,
 )
 
 
@@ -319,14 +303,7 @@ class AttendanceRulesTests(TestCase):
         self.assertEqual(rep.data["report"]["total_present_days"], 1.5)
         self.assertEqual(rep.data["report"]["total_absent_days"], 1.5)
 
-    @override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
     def test_calendar_month_attendance_retention_policy(self):
-        OrganizationEmailConfig.objects.create(
-            organization=self.org,
-            email="owner@sunrise.example",
-            is_verified=True,
-            verified_at=timezone.now(),
-        )
         jan_day = date(2026, 1, 15)
         feb_day = date(2026, 2, 10)
         mar_day = date(2026, 3, 20)
@@ -635,8 +612,7 @@ class AttendanceRulesTests(TestCase):
         )
 
 
-@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
-class NotificationsAndArchivalTests(TestCase):
+class NotificationsAndRetentionTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.org_a = Organization.objects.create(name="Alpha Logistics", code="alpha_arch")
@@ -794,9 +770,10 @@ class NotificationsAndArchivalTests(TestCase):
         self.assertEqual(OwnerNotification.objects.filter(organization=self.org_a, work_outside_request_id=req_id).count(), 2)
         self.assertEqual(OwnerNotification.objects.filter(organization=self.org_b).count(), 0)
 
-        # Staff cannot access Owner notifications or archives
+        # Staff cannot access Owner notifications; obsolete archive endpoints are removed (404)
         self.assertEqual(self.client.get("/api/v1/attendance/notifications/").status_code, status.HTTP_403_FORBIDDEN)
-        self.assertEqual(self.client.get("/api/v1/attendance/archives/").status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(self.client.get("/api/v1/attendance/archives/").status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(self.client.post("/api/v1/attendance/archives/1/retry-email/").status_code, status.HTTP_404_NOT_FOUND)
 
         # Owner A1 checks notifications repeatedly -> no duplicates, persistent unread count
         self._auth(self.owner_a1, "own-a1-notif")
@@ -827,323 +804,98 @@ class NotificationsAndArchivalTests(TestCase):
             self.assertTrue(notif.is_handled)
             self.assertTrue(notif.is_read)
 
-    def test_calendar_month_cutoff_excel_generation_and_email_archival(self):
+    def test_direct_retention_cleanup_deletes_eligible_preserves_notifications_and_rolls_back_on_error(self):
         # Verify calendar-month cutoff: Apr 30 keeps Jan; May 1 deletes Jan
         self.assertEqual(get_retention_cutoff_date(date(2027, 4, 30)), date(2027, 1, 1))
         self.assertEqual(get_retention_cutoff_date(date(2027, 5, 1)), date(2027, 2, 1))
 
         # Seed Jan 2026 & Feb 2026 for Org A, plus Jan 2026 for Org B
-        wo_jan, notif_jan = self._seed_month_data(self.org_a, self.emp_a, self.owner_a1, 2026, 1)
+        _, notif_jan = self._seed_month_data(self.org_a, self.emp_a, self.owner_a1, 2026, 1)
         self._seed_month_data(self.org_a, self.emp_a, self.owner_a1, 2026, 2)
         self._seed_month_data(self.org_b, self.emp_b, self.owner_b, 2026, 1)
 
-        # Generate and validate 4-sheet workbook directly
-        xlsx_bytes, metadata = generate_monthly_attendance_workbook(self.org_a, 2026, 1)
-        validate_monthly_attendance_workbook(xlsx_bytes, metadata)
-        wb = load_workbook(io.BytesIO(xlsx_bytes), data_only=True)
-        self.assertEqual(wb.sheetnames, [SHEET_SUMMARY, SHEET_DAILY, SHEET_AUDITS, SHEET_OUTSIDE])
-        # Excludes Owners and tracks employees with month attendance (Employee A)
-        self.assertEqual(metadata["employee_count"], 1)
-        summary_names = [wb[SHEET_SUMMARY].cell(row=r, column=1).value for r in range(5, wb[SHEET_SUMMARY].max_row + 1)]
-        self.assertNotIn(self.owner_a1.name, summary_names)
-        # Employee A had 1.5 present (1 normal + 0.5 half) & 1.5 absent (1 full + 0.5 half) in Jan
-        self.assertEqual(metadata["total_present_days_sum"], Decimal("1.5"))
-        self.assertEqual(metadata["total_absent_days_sum"], Decimal("1.5"))
-
-        # 1. Missing Owner email prevents deletion
-        may_1_ist = datetime(2026, 5, 1, 0, 5, tzinfo=IST)
-        res_missing = archive_and_purge_expired_attendance(now_ist=may_1_ist, dry_run=False)
-        self.assertEqual(res_missing["deleted_records"], 0)
-        exp_a = AttendanceArchiveExport.objects.get(organization=self.org_a, report_year=2026, report_month=1)
-        self.assertEqual(exp_a.email_status, AttendanceArchiveExport.EmailStatusChoices.MISSING_OR_UNVERIFIED)
-        self.assertFalse(exp_a.db_deleted)
+        # Dry run reports eligible records without deleting anything
+        dry_res = purge_expired_attendance(now_ist=datetime(2026, 5, 1, 0, 15, tzinfo=IST), dry_run=True)
+        self.assertTrue(dry_res["dry_run"])
+        self.assertEqual(dry_res["cutoff_exclusive_date"], "2026-02-01")
+        self.assertEqual(dry_res["affected_months"], ["2026-01"])
+        self.assertEqual(dry_res["deleted_records"], 0)
+        self.assertEqual(dry_res["would_delete_records"], 4)
+        self.assertEqual(dry_res["would_delete_daily_statuses"], 4)
+        self.assertEqual(dry_res["would_delete_work_outside_requests"], 2)
+        self.assertEqual(dry_res["would_delete_manual_audits"], 2)
         self.assertEqual(
-            AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__year=2026, attendance_date__month=1).count(),
-            2,
+            AttendanceRecord.objects.filter(attendance_date__year=2026, attendance_date__month=1).count(),
+            4,
         )
 
-        # 2. Unverified Owner email also prevents deletion
-        cfg_a = OrganizationEmailConfig.objects.create(
-            organization=self.org_a,
-            email="reports@alpha.example",
-            is_verified=False,
-        )
-        res_unverified = archive_month_for_organization(self.org_a, 2026, 1, delete_after_archive=True)
-        self.assertEqual(res_unverified.email_status, AttendanceArchiveExport.EmailStatusChoices.MISSING_OR_UNVERIFIED)
-        self.assertFalse(res_unverified.db_deleted)
-
-        # 3. Verify Org A email, test workbook validation failure prevents deletion
-        cfg_a.is_verified = True
-        cfg_a.verified_at = timezone.now()
-        cfg_a.save(update_fields=["is_verified", "verified_at"])
-        with patch("attendance.archival_service.validate_monthly_attendance_workbook", side_effect=ValueError("Bad sheet")):
-            mail.outbox.clear()
-            failed_val = archive_month_for_organization(self.org_a, 2026, 1, delete_after_archive=True)
-            self.assertEqual(failed_val.email_status, AttendanceArchiveExport.EmailStatusChoices.FAILED)
-            self.assertFalse(failed_val.archive_verified)
-            self.assertFalse(failed_val.db_deleted)
-            self.assertEqual(len(mail.outbox), 0)
-            self.assertEqual(
-                AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__year=2026, attendance_date__month=1).count(),
-                2,
-            )
-
-        # 4. SMTP failure leaves PROCESSING because delivery outcome is uncertain.
+        # Simulate failure during cleanup -> transaction rolls back cleanly for failed org/month
         with patch(
-            "attendance.archival_service._send_archive_email",
-            side_effect=RuntimeError("SMTP unreachable"),
+            "attendance.services._delete_expired_month_records",
+            side_effect=[RuntimeError("Simulated DB error"), {"records": 2, "statuses": 2, "requests": 1, "audits": 1}],
         ):
-            failed_smtp = archive_month_for_organization(
-                self.org_a, 2026, 1, delete_after_archive=True
-            )
-
+            failed_res = purge_expired_attendance(now_ist=datetime(2026, 5, 1, 0, 15, tzinfo=IST), dry_run=False)
+            self.assertEqual(len(failed_res["errors"]), 1)
+            self.assertEqual(failed_res["errors"][0]["organization_id"], self.org_a.id)
+            self.assertEqual(failed_res["errors"][0]["month"], "2026-01")
+            # Org A Jan 2026 rows remain intact because deletion rolled back
             self.assertEqual(
-                failed_smtp.email_status,
-                AttendanceArchiveExport.EmailStatusChoices.PROCESSING,
-            )
-            self.assertTrue(failed_smtp.archive_verified)
-            self.assertFalse(failed_smtp.db_deleted)
-            self.assertIn("SMTP unreachable", failed_smtp.failure_details)
-            self.assertIn("uncertain", failed_smtp.failure_details.lower())
-
-            self.assertEqual(
-                AttendanceRecord.objects.filter(
-                    organization=self.org_a,
-                    attendance_date__year=2026,
-                    attendance_date__month=1,
-                ).count(),
+                AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__month=1).count(),
                 2,
             )
+            self.assertEqual(
+                AttendanceDailyStatus.objects.filter(organization=self.org_a, attendance_date__month=1).count(),
+                2,
+            )
+            self.assertEqual(
+                WorkOutsideRequest.objects.filter(organization=self.org_a, attendance_date__month=1).count(),
+                1,
+            )
+            self.assertEqual(
+                ManualAttendanceAudit.objects.filter(organization=self.org_a, attendance_date__month=1).count(),
+                1,
+            )
 
-        # 5. Retry via Owner API succeeds only after explicit reconciliation.
-        self._auth(self.owner_a1, "own-a1-arch")
+        # Management command exits non-zero when an error occurs
+        with patch("attendance.services._delete_expired_month_records", side_effect=RuntimeError("Transient failure")):
+            with self.assertRaises(CommandError):
+                call_command("purge_attendance_retention", "--date", "2026-05-01")
 
-        # Obsolete download endpoint is removed (404)
-        self.assertEqual(
-            self.client.get(f"/api/v1/attendance/archives/{failed_smtp.id}/download/").status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
+        # Retrying succeeds cleanly and deletes all eligible Jan 2026 records across all 4 tables
+        retry_res = purge_expired_attendance(now_ist=datetime(2026, 5, 1, 0, 15, tzinfo=IST), dry_run=False)
+        self.assertEqual(retry_res["errors"], [])
+        self.assertEqual(retry_res["deleted_records"], 4)
+        self.assertEqual(retry_res["deleted_daily_statuses"], 4)
+        self.assertEqual(retry_res["deleted_work_outside_requests"], 2)
+        self.assertEqual(retry_res["deleted_manual_audits"], 2)
 
-        # A PROCESSING archive must not automatically send a duplicate email.
-        mail.outbox.clear()
-
-        blocked_retry = self.client.post(
-            f"/api/v1/attendance/archives/{failed_smtp.id}/retry-email/"
-        )
-
-        self.assertEqual(
-            blocked_retry.status_code,
-            status.HTTP_409_CONFLICT,
-        )
-        self.assertEqual(len(mail.outbox), 0)
-
-        failed_smtp.refresh_from_db()
-        self.assertEqual(
-            failed_smtp.email_status,
-            AttendanceArchiveExport.EmailStatusChoices.PROCESSING,
-        )
-
-        # Simulate manual reconciliation:
-        # Owner/provider logs confirm the previous email was NOT accepted.
-        # Only after this confirmation is another send permitted.
-        failed_smtp.email_status = AttendanceArchiveExport.EmailStatusChoices.FAILED
-        failed_smtp.failure_details = (
-            "Owner reconciliation: provider logs confirm that the previous "
-            "email was not accepted. Retry is now permitted."
-        )
-        failed_smtp.save(
-            update_fields=["email_status", "failure_details", "updated_at"]
-        )
-
-        mail.outbox.clear()
-        retry_res = self.client.post(f"/api/v1/attendance/archives/{failed_smtp.id}/retry-email/")
-        self.assertEqual(retry_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].to, ["reports@alpha.example"])
-        self.assertNotIn("stored in DMS archive storage", mail.outbox[0].body)
-        self.assertEqual(len(mail.outbox[0].attachments), 1)
-        self.assertTrue(mail.outbox[0].attachments[0][0].endswith(".xlsx"))
-
-        exp_a.refresh_from_db()
-        self.assertEqual(exp_a.email_status, AttendanceArchiveExport.EmailStatusChoices.SENT)
-        self.assertEqual(exp_a.email_destination, "reports@alpha.example")
-        self.assertIsNotNone(exp_a.email_sent_at)
-        self.assertTrue(exp_a.db_deleted)
-        self.assertIsNotNone(exp_a.db_deleted_at)
-
-        # Org A Jan 2026 attendance-related records deleted
-        self.assertEqual(AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__month=1).count(), 0)
-        self.assertEqual(AttendanceDailyStatus.objects.filter(organization=self.org_a, attendance_date__month=1).count(), 0)
-        self.assertEqual(ManualAttendanceAudit.objects.filter(organization=self.org_a, attendance_date__month=1).count(), 0)
-        self.assertEqual(WorkOutsideRequest.objects.filter(organization=self.org_a, attendance_date__month=1).count(), 0)
+        self.assertEqual(AttendanceRecord.objects.filter(attendance_date__year=2026, attendance_date__month=1).count(), 0)
+        self.assertEqual(AttendanceDailyStatus.objects.filter(attendance_date__year=2026, attendance_date__month=1).count(), 0)
+        self.assertEqual(WorkOutsideRequest.objects.filter(attendance_date__year=2026, attendance_date__month=1).count(), 0)
+        self.assertEqual(ManualAttendanceAudit.objects.filter(attendance_date__year=2026, attendance_date__month=1).count(), 0)
 
         # OwnerNotification preserved with work_outside_request=None and API serializes cleanly
         notif_jan.refresh_from_db()
         self.assertIsNone(notif_jan.work_outside_request)
         self.assertEqual(notif_jan.employee_name, self.emp_a.name)
+        self._auth(self.owner_a1, "own-a1-notif-after-purge")
         notif_list = self.client.get("/api/v1/attendance/notifications/")
         self.assertEqual(notif_list.status_code, status.HTTP_200_OK)
         notif_by_id = {n["id"]: n for n in notif_list.data["notifications"]}
         self.assertIn(notif_jan.id, notif_by_id)
         self.assertIsNone(notif_by_id[notif_jan.id]["request_id"])
 
-        # Org A non-expired Feb 2026, Org B Jan 2026, Holidays, Employees, QR untouched
+        # Non-expired Feb 2026, Holidays, Employees, and QR untouched
         self.assertEqual(AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__month=2).count(), 2)
-        self.assertEqual(AttendanceRecord.objects.filter(organization=self.org_b, attendance_date__month=1).count(), 2)
         self.assertEqual(OrganizationHoliday.objects.filter(organization=self.org_a, holiday_date__month=1).count(), 1)
         self.assertTrue(Employee.objects.filter(pk=self.emp_a.pk).exists())
         self.assertTrue(OrganizationQR.objects.filter(organization=self.org_a).exists())
 
-    def test_retry_after_sent_deletes_without_duplicate_email_and_archived_month_rejects_edits(self):
-        today = get_ist_today()
-        # Pick a date inside retention window (e.g. previous month 10th)
-        first_this_month = today.replace(day=1)
-        target_day = (first_this_month - timedelta(days=1)).replace(day=10)
-        target_year, target_month = target_day.year, target_day.month
-
-        OrganizationEmailConfig.objects.create(
-            organization=self.org_a,
-            email="verified@alpha.example",
-            is_verified=True,
-            verified_at=timezone.now(),
-        )
-        self._seed_month_data(self.org_a, self.emp_a, self.owner_a1, target_year, target_month)
-
-        # Expired month (well past retention cutoff) for retry-after-SENT deletion check
-        expired_year, expired_month = 2025, 1
-        self._seed_month_data(self.org_a, self.emp_a, self.owner_a1, expired_year, expired_month)
-
-        # Simulate email SENT succeeds, but deletion throws an error on the expired month
-        mail.outbox.clear()
-        with patch("attendance.archival_service._delete_expired_month_records", side_effect=RuntimeError("DB lock timeout")):
-            exp_res = archive_month_for_organization(self.org_a, expired_year, expired_month, delete_after_archive=True)
-            self.assertEqual(exp_res.email_status, AttendanceArchiveExport.EmailStatusChoices.SENT)
-            self.assertFalse(exp_res.db_deleted)
-            self.assertEqual(len(mail.outbox), 1)
-            self.assertIn("DB lock timeout", exp_res.failure_details)
-
-        # Also simulate an in-window month that has already been emailed (`email_status=SENT`, `db_deleted=False`)
-        with patch("attendance.archival_service._delete_expired_month_records"):
-            res = archive_month_for_organization(self.org_a, target_year, target_month, delete_after_archive=False)
-            self.assertEqual(res.email_status, AttendanceArchiveExport.EmailStatusChoices.SENT)
-            self.assertFalse(res.db_deleted)
-
-        # Even though DB deletion did not happen and records remain, month is already emailed -> edits MUST be rejected
-        self._auth(self.owner_a1, "own-a1-archived-edit")
-        non_holiday_day = date(target_year, target_month, 8)
-        manual_edit = self.client.post(
-            "/api/v1/attendance/monitoring/manual-entry/",
-            {
-                "employee_id": self.emp_a.id,
-                "date": non_holiday_day.isoformat(),
-                "attendance_status": "NORMAL",
-                "work_start": "09:15",
-            },
-            format="json",
-        )
-        self.assertEqual(manual_edit.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("archived", str(manual_edit.data).lower())
-
-        wo = WorkOutsideRequest.objects.filter(organization=self.org_a, attendance_date__year=target_year, attendance_date__month=target_month).first()
-        wo_accept = self.client.post(f"/api/v1/attendance/monitoring/requests/{wo.id}/accept/")
-        self.assertEqual(wo_accept.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("archived", str(wo_accept.data).lower())
-
-        holiday_add = self.client.post(
-            "/api/v1/attendance/holidays/",
-            {"holiday_date": date(target_year, target_month, 15).isoformat(), "title": "Late Holiday"},
-            format="json",
-        )
-        self.assertEqual(holiday_add.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("archived", str(holiday_add.data).lower())
-
-        # Retry on the expired SENT archive completes deletion WITHOUT sending another duplicate email
-        mail.outbox.clear()
-        retry_res = self.client.post(f"/api/v1/attendance/archives/{exp_res.id}/retry-email/")
-        self.assertEqual(retry_res.status_code, status.HTTP_200_OK)
-        self.assertIn("no duplicate email", retry_res.data["detail"].lower())
-        self.assertEqual(len(mail.outbox), 0)
-        exp_res.refresh_from_db()
-        self.assertTrue(exp_res.db_deleted)
-        self.assertEqual(exp_res.failure_details, "")
-        self.assertEqual(
-            AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__year=expired_year, attendance_date__month=expired_month).count(),
-            0,
-        )
-
-    def test_archived_month_blocks_qr_work_outside_submit_holiday_delete_and_auto_absence(self):
-        today = get_ist_today()
-        OrganizationLocation.objects.create(
-            organization=self.org_a,
-            latitude="12.971600",
-            longitude="77.594600",
-            radius_meters=100,
-            updated_by=self.owner_a1,
-        )
-        hol = OrganizationHoliday.objects.create(
-            organization=self.org_a,
-            holiday_date=today,
-            title="Current Month Holiday",
-        )
-        AttendanceArchiveExport.objects.create(
-            organization=self.org_a,
-            report_year=today.year,
-            report_month=today.month,
-            file_name="archive_locked.xlsx",
-            email_destination="owner@alpha.example",
-            email_status=AttendanceArchiveExport.EmailStatusChoices.SENT,
-            archive_verified=True,
-        )
-
-        # Service-level QR event blocked
-        with self.assertRaises(ArchivedMonthError):
-            record_official_attendance_event(
-                employee=self.emp_a,
-                event_type=AttendanceEventType.WORK_START,
-                source=AttendanceRecord.SourceChoices.QR,
-                target_date=today,
-            )
-
-        # API QR submission blocked (HTTP 400)
-        self._auth(self.emp_a, "emp-arch-qr")
-        qr_res = self.client.post(
-            "/api/v1/attendance/qr-submit/",
-            {
-                "latitude": 12.9716,
-                "longitude": 77.5946,
-                "qr_token": "QR-ALPHA-1",
-                "event_type": "WORK_START",
-            },
-            format="json",
-        )
-        self.assertEqual(qr_res.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # API new Work Outside submission blocked (HTTP 400)
-        wo_res = self.client.post(
-            "/api/v1/attendance/work-outside/",
-            {"event_type": "WORK_START", "reason": "Locked month"},
-            format="json",
-        )
-        self.assertEqual(wo_res.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("archived", str(wo_res.data).lower())
-
-        # API Holiday deletion blocked (HTTP 400)
-        self._auth(self.owner_a1, "own-arch-hol")
-        del_hol = self.client.delete(f"/api/v1/attendance/holidays/{hol.id}/")
-        self.assertEqual(del_hol.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertTrue(OrganizationHoliday.objects.filter(pk=hol.id).exists())
-
-        # Auto absence skips archived month (and still creates for non-archived org_b if not holiday)
-        yesterday = today - timedelta(days=1)
-        if yesterday.month == today.month:
-            Employee.objects.filter(pk=self.emp_a.pk).update(created_at=timezone.now() - timedelta(days=10))
-            process_auto_absence(
-                target_date=yesterday,
-                now_ist=datetime(today.year, today.month, today.day, 23, 59, tzinfo=IST),
-            )
-            self.assertFalse(
-                AttendanceDailyStatus.objects.filter(employee=self.emp_a, attendance_date=yesterday).exists()
-            )
+        # Management command dry-run and real run execute cleanly with --date
+        call_command("purge_attendance_retention", "--date", "2026-06-01", "--dry-run")
+        self.assertEqual(AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__month=2).count(), 2)
+        call_command("purge_attendance_retention", "--date", "2026-06-01")
+        self.assertEqual(AttendanceRecord.objects.filter(organization=self.org_a, attendance_date__month=2).count(), 0)
 
 
 class OrganizationAttendanceRulesTests(TestCase):
@@ -1265,7 +1017,7 @@ class OrganizationAttendanceRulesTests(TestCase):
         self.assertEqual(check_b.data["rules"]["monday"], "NORMAL")
         self.assertEqual(check_b.data["rules"]["saturday"], "NORMAL")
 
-    def test_double_deduction_calculations_reports_holidays_and_excel_export(self):
+    def test_double_deduction_calculations_reports_and_holidays(self):
         # December 2026 calendar weekdays:
         # 2026-12-05 = Saturday (Double) -> FULL_ABSENT => 2 absent
         # 2026-12-07 = Monday (Double) -> HALF_DAY => 0.5 present, 1 absent
@@ -1348,12 +1100,6 @@ class OrganizationAttendanceRulesTests(TestCase):
         if prof_res.data["monthly_attendance_summary"]["month"] == 12:
             self.assertEqual(prof_res.data["monthly_attendance_summary"]["total_absent_days"], 4.5)
 
-        # Excel archival workbook matches the exact same totals
-        xlsx_bytes, metadata = generate_monthly_attendance_workbook(self.org_a, 2026, 12)
-        validate_monthly_attendance_workbook(xlsx_bytes, metadata)
-        self.assertEqual(metadata["total_present_days_sum"], Decimal("2.0"))
-        self.assertEqual(metadata["total_absent_days_sum"], Decimal("4.5"))
-
         # Org B with same statuses still gets Normal 1x/0.5x calculation (not affected by Org A)
         AttendanceDailyStatus.objects.create(
             organization=self.org_b,
@@ -1384,7 +1130,7 @@ class OrganizationAttendanceRulesTests(TestCase):
 
 
 @skipUnless(connection.vendor == "postgresql", "Requires PostgreSQL advisory lock support")
-class PostgresArchivalConcurrencyTests(TransactionTestCase):
+class PostgresRetentionConcurrencyTests(TransactionTestCase):
     def test_advisory_lock_key_distinct_and_postgres_serializes_same_org_month(self):
         from attendance.services import _month_advisory_lock_key
 

@@ -1,6 +1,5 @@
 from django.contrib import admin
 from attendance.models import (
-    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceRecord,
     ManualAttendanceAudit,
@@ -45,12 +44,6 @@ class ManualAttendanceAuditAdmin(admin.ModelAdmin):
 class OwnerNotificationAdmin(admin.ModelAdmin):
     list_display = ("recipient", "organization", "employee_name", "request_status", "is_read", "is_handled", "created_at")
     list_filter = ("organization", "is_read", "is_handled", "request_status")
-
-
-@admin.register(AttendanceArchiveExport)
-class AttendanceArchiveExportAdmin(admin.ModelAdmin):
-    list_display = ("organization", "report_year", "report_month", "file_name", "email_status", "archive_verified", "db_deleted", "created_at")
-    list_filter = ("organization", "email_status", "archive_verified", "db_deleted")
 
 
 @admin.register(OrganizationAttendanceRule)

@@ -8,7 +8,6 @@ from accounts.models import (
     AppRelease,
     Employee,
     Organization,
-    OrganizationEmailConfig,
     OrganizationLocation,
     OrganizationQR,
 )
@@ -210,42 +209,6 @@ class OrganizationQRSerializer(serializers.ModelSerializer):
     class Meta:
         model = OrganizationQR
         fields = ["qr_token", "version", "updated_at"]
-
-
-class OrganizationEmailConfigSerializer(serializers.ModelSerializer):
-    updated_by_name = serializers.CharField(source="updated_by.name", read_only=True, default=None)
-    has_pending_verification = serializers.SerializerMethodField()
-
-    class Meta:
-        model = OrganizationEmailConfig
-        fields = [
-            "email",
-            "is_verified",
-            "verified_at",
-            "has_pending_verification",
-            "updated_by_name",
-            "updated_at",
-        ]
-
-    def get_has_pending_verification(self, obj):
-        return bool(obj.email and not obj.is_verified)
-
-
-class OrganizationEmailUpdateSerializer(serializers.Serializer):
-    email = serializers.EmailField(max_length=254)
-
-    def validate_email(self, value):
-        return value.strip().lower()
-
-
-class OrganizationEmailVerifySerializer(serializers.Serializer):
-    otp = serializers.CharField(min_length=6, max_length=6)
-
-    def validate_otp(self, value):
-        cleaned = value.strip()
-        if not cleaned.isdigit() or len(cleaned) != 6:
-            raise serializers.ValidationError("Enter the 6-digit verification code.")
-        return cleaned
 
 
 class AppReleaseSerializer(serializers.ModelSerializer):

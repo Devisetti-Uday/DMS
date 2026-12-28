@@ -1,12 +1,10 @@
 
 """Comprehensive tests for Organization, Auth, Device Binding, Single Session, Profile & Employee Management."""
 
-import re
 from datetime import timedelta
 
-from django.core import mail
 from django.core.management import call_command
-from django.test import TestCase, override_settings
+from django.test import TestCase
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APIClient
@@ -17,7 +15,6 @@ from accounts.models import (
     DeviceInstallation,
     Employee,
     Organization,
-    OrganizationEmailConfig,
 )
 
 
@@ -541,8 +538,7 @@ class AccountsAndSecurityTests(TestCase):
         )
 
 
-@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
-class OrganizationEmailAndAppReleaseTests(TestCase):
+class AppReleaseTests(TestCase):
     def setUp(self):
         self.client = APIClient()
         self.org_a = Organization.objects.create(
@@ -590,154 +586,17 @@ class OrganizationEmailAndAppReleaseTests(TestCase):
             HTTP_AUTHORIZATION=f"Bearer {res.data['token']}"
         )
 
-    def test_organization_email_configuration_verification_and_permissions(self):
-        # Unauthorized roles cannot access or mutate email configuration.
-        for user, uuid in (
-            (self.emp_a, "emp-email-1"),
-            (self.operator_a, "op-email-1"),
+    def test_organization_email_endpoints_removed(self):
+        self._auth(self.owner_a, "owner-email-removed")
+        for method, path in (
+            ("get", "/api/v1/organizations/current/email/"),
+            ("put", "/api/v1/organizations/current/email/"),
+            ("post", "/api/v1/organizations/current/email/request-verification/"),
+            ("post", "/api/v1/organizations/current/email/verify/"),
+            ("post", "/api/v1/organizations/current/email/test/"),
         ):
-            self._auth(user, uuid)
-
-            self.assertEqual(
-                self.client.get(
-                    "/api/v1/organizations/current/email/"
-                ).status_code,
-                status.HTTP_403_FORBIDDEN,
-            )
-
-            self.assertEqual(
-                self.client.put(
-                    "/api/v1/organizations/current/email/",
-                    {"email": "reports@alpha.example"},
-                    format="json",
-                ).status_code,
-                status.HTTP_403_FORBIDDEN,
-            )
-
-        self._auth(self.owner_a, "owner-email-1")
-
-        # Invalid email is rejected.
-        invalid_res = self.client.put(
-            "/api/v1/organizations/current/email/",
-            {"email": "not-an-email"},
-            format="json",
-        )
-        self.assertEqual(
-            invalid_res.status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-
-        # Add email address; verification is initially false.
-        add_res = self.client.put(
-            "/api/v1/organizations/current/email/",
-            {"email": "Owner.Reports@Alpha.example"},
-            format="json",
-        )
-        self.assertEqual(add_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(
-            add_res.data["email_config"]["email"],
-            "owner.reports@alpha.example",
-        )
-        self.assertFalse(
-            add_res.data["email_config"]["is_verified"]
-        )
-
-        # Cannot send test email before verification.
-        unverified_test = self.client.post(
-            "/api/v1/organizations/current/email/test/"
-        )
-        self.assertEqual(
-            unverified_test.status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-
-        # Request verification sends OTP email.
-        mail.outbox.clear()
-
-        req_otp = self.client.post(
-            "/api/v1/organizations/current/email/request-verification/"
-        )
-        self.assertEqual(req_otp.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(mail.outbox), 1)
-
-        match = re.search(r"\b(\d{6})\b", mail.outbox[0].body)
-        self.assertIsNotNone(match)
-        otp_code = match.group(1)
-
-        # Wrong OTP fails.
-        bad_verify = self.client.post(
-            "/api/v1/organizations/current/email/verify/",
-            {
-                "otp": (
-                    "000000"
-                    if otp_code != "000000"
-                    else "111111"
-                )
-            },
-            format="json",
-        )
-        self.assertEqual(
-            bad_verify.status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
-
-        # Correct OTP verifies the email address.
-        ok_verify = self.client.post(
-            "/api/v1/organizations/current/email/verify/",
-            {"otp": otp_code},
-            format="json",
-        )
-        self.assertEqual(ok_verify.status_code, status.HTTP_200_OK)
-        self.assertTrue(
-            ok_verify.data["email_config"]["is_verified"]
-        )
-
-        # Test email succeeds once verified.
-        mail.outbox.clear()
-
-        test_res = self.client.post(
-            "/api/v1/organizations/current/email/test/"
-        )
-        self.assertEqual(test_res.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(
-            mail.outbox[0].to,
-            ["owner.reports@alpha.example"],
-        )
-
-        # Updating email resets verification status.
-        update_res = self.client.put(
-            "/api/v1/organizations/current/email/",
-            {"email": "new@alpha.example"},
-            format="json",
-        )
-        self.assertEqual(update_res.status_code, status.HTTP_200_OK)
-        self.assertFalse(
-            update_res.data["email_config"]["is_verified"]
-        )
-
-        # Expired OTP is rejected.
-        self.client.post(
-            "/api/v1/organizations/current/email/request-verification/"
-        )
-
-        cfg = OrganizationEmailConfig.objects.get(
-            organization=self.org_a
-        )
-        cfg.verification_expires_at = (
-            timezone.now() - timedelta(minutes=1)
-        )
-        cfg.save(update_fields=["verification_expires_at"])
-
-        expired_verify = self.client.post(
-            "/api/v1/organizations/current/email/verify/",
-            {"otp": "123456"},
-            format="json",
-        )
-        self.assertEqual(
-            expired_verify.status_code,
-            status.HTTP_400_BAD_REQUEST,
-        )
+            res = getattr(self.client, method)(path, {}, format="json")
+            self.assertEqual(res.status_code, status.HTTP_404_NOT_FOUND)
 
     def test_app_release_version_check_and_permissions(self):
         # Staff cannot create releases.

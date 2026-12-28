@@ -11,9 +11,7 @@ from rest_framework.views import APIView
 
 from accounts.models import Employee, OrganizationQR
 from accounts.permissions import IsOrganizationMember, IsOwner
-from attendance.archival_service import archive_month_for_organization
 from attendance.models import (
-    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
@@ -24,7 +22,6 @@ from attendance.models import (
     WorkOutsideRequest,
 )
 from attendance.serializers import (
-    AttendanceArchiveExportSerializer,
     LocationCheckSerializer,
     ManualAbsenceSerializer,
     ManualAttendanceAuditSerializer,
@@ -40,20 +37,17 @@ from attendance.serializers import (
     WorkOutsideRequestSerializer,
 )
 from attendance.services import (
-    ArchivedMonthError,
     ConfirmationRequiredError,
     acquire_month_attendance_lock,
     apply_manual_attendance_entry,
     build_timings_snapshot,
     create_work_outside_notifications,
-    ensure_month_not_archived,
     get_day_events_dict,
     get_day_timing_sources_dict,
     get_eligible_events,
     get_ist_today,
     get_monthly_attendance_summary,
     get_retention_cutoff_date,
-    is_month_archived,
     record_official_attendance_event,
     sync_notifications_on_work_outside_decision,
     validate_event_eligibility,
@@ -259,17 +253,6 @@ class WorkOutsideListCreateView(APIView):
         with transaction.atomic():
             acquire_month_attendance_lock(request.user.organization_id, today_ist.year, today_ist.month)
             Employee.objects.select_for_update().get(pk=request.user.pk)
-
-            if is_month_archived(request.user.organization, today_ist.year, today_ist.month):
-                return Response(
-                    {
-                        "detail": (
-                            f"Attendance for {today_ist.strftime('%B %Y')} has already been archived "
-                            "and emailed. New Work Outside requests cannot be submitted for an archived month."
-                        )
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
 
             validate_event_eligibility(request.user, today_ist, event_type)
 
@@ -501,19 +484,13 @@ class OwnerWorkOutsideDecisionView(APIView):
 
             now = timezone.now()
             if self.decision == "ACCEPT":
-                try:
-                    record = record_official_attendance_event(
-                        employee=wo_req.employee,
-                        event_type=wo_req.event_type,
-                        source=AttendanceRecord.SourceChoices.WORK_OUTSIDE,
-                        target_date=wo_req.attendance_date,
-                        recorded_at=now,
-                    )
-                except ArchivedMonthError as exc:
-                    return Response(
-                        {"detail": exc.detail_message},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
+                record = record_official_attendance_event(
+                    employee=wo_req.employee,
+                    event_type=wo_req.event_type,
+                    source=AttendanceRecord.SourceChoices.WORK_OUTSIDE,
+                    target_date=wo_req.attendance_date,
+                    recorded_at=now,
+                )
                 wo_req.status = WorkOutsideRequest.StatusChoices.APPROVED
                 wo_req.reviewed_by = request.user
                 wo_req.reviewed_at = now
@@ -526,17 +503,6 @@ class OwnerWorkOutsideDecisionView(APIView):
                         "recorded_time_ist": timezone.localtime(record.recorded_at).strftime("%I:%M %p"),
                     }
                 )
-
-            try:
-                ensure_month_not_archived(
-                    wo_req.organization,
-                    wo_req.attendance_date.year,
-                    wo_req.attendance_date.month,
-                    f"Attendance for {wo_req.attendance_date.strftime('%B %Y')} has already been "
-                    "archived and emailed, so this request cannot be modified.",
-                )
-            except ArchivedMonthError as exc:
-                return Response({"detail": exc.detail_message}, status=status.HTTP_400_BAD_REQUEST)
 
             wo_req.status = WorkOutsideRequest.StatusChoices.REJECTED
             wo_req.reviewed_by = request.user
@@ -666,7 +632,6 @@ class OwnerEmployeeDayDetailView(APIView):
                 "today_ist": today_ist.isoformat(),
                 "retention_earliest_date": cutoff_date.isoformat(),
                 "within_retention_window": cutoff_date <= target_date <= today_ist,
-                "is_archived": is_month_archived(request.user.organization, target_date.year, target_date.month),
                 "is_future": target_date > today_ist,
                 "is_holiday": holiday is not None,
                 "holiday_title": holiday.title if holiday else None,
@@ -799,17 +764,6 @@ class OrganizationHolidayListCreateView(APIView):
                 holiday_date.month,
             )
 
-            if is_month_archived(request.user.organization, holiday_date.year, holiday_date.month):
-                return Response(
-                    {
-                        "detail": (
-                            f"Attendance for {holiday_date.strftime('%B %Y')} has already been archived "
-                            "and emailed. Holidays for archived months cannot be modified."
-                        )
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-
             if OrganizationHoliday.objects.filter(
                 organization=request.user.organization, holiday_date=holiday_date
             ).exists():
@@ -860,16 +814,6 @@ class OrganizationHolidayDeleteView(APIView):
                 pk=holiday_id,
                 organization=request.user.organization,
             )
-            if is_month_archived(request.user.organization, holiday.holiday_date.year, holiday.holiday_date.month):
-                return Response(
-                    {
-                        "detail": (
-                            f"Attendance for {holiday.holiday_date.strftime('%B %Y')} has already been archived "
-                            "and emailed. Holidays for archived months cannot be removed."
-                        )
-                    },
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
             holiday.delete()
         return Response({"detail": "Holiday removed successfully."})
 
@@ -971,116 +915,6 @@ class OwnerNotificationMarkHandledView(APIView):
             notif.read_at = now
         notif.save(update_fields=["is_handled", "handled_at", "handled_by", "is_read", "read_at"])
         return Response({"notification": OwnerNotificationSerializer(notif).data})
-
-
-class OwnerArchiveExportListView(APIView):
-    """Owner-only archive export history and email delivery/alert status."""
-
-    permission_classes = [IsOwner]
-
-    def get(self, request):
-        exports = AttendanceArchiveExport.objects.filter(
-            organization=request.user.organization
-        ).order_by("-report_year", "-report_month")
-        has_alerts = exports.filter(
-            email_status__in=[
-                AttendanceArchiveExport.EmailStatusChoices.FAILED,
-                AttendanceArchiveExport.EmailStatusChoices.MISSING_OR_UNVERIFIED,
-            ]
-        ).exists()
-        return Response(
-            {
-                "has_attention_required": has_alerts,
-                "archives": AttendanceArchiveExportSerializer(exports, many=True).data,
-            }
-        )
-
-
-class OwnerArchiveRetryEmailView(APIView):
-    """Owner-only manual retry of archive email delivery (and retention deletion if month is expired)."""
-
-    permission_classes = [IsOwner]
-
-    def post(self, request, archive_id):
-        export_obj = get_object_or_404(
-            AttendanceArchiveExport,
-            pk=archive_id,
-            organization=request.user.organization,
-        )
-
-        prev_status = export_obj.email_status
-        prev_deleted = export_obj.db_deleted
-
-        # Do not retry while the previous SMTP delivery outcome is uncertain.
-        # SMTP may have accepted the email before the connection failed.
-        # Retrying in this state could send the same archive more than once.
-        if prev_status == AttendanceArchiveExport.EmailStatusChoices.PROCESSING:
-            return Response(
-                {
-                    "detail": (
-                        "The previous email delivery outcome is uncertain. "
-                        "Check the Owner inbox and mail-provider logs before "
-                        "manually reconciling this archive. No duplicate email "
-                        "will be sent automatically."
-                    ),
-                    "archive": AttendanceArchiveExportSerializer(export_obj).data,
-                },
-                status=status.HTTP_409_CONFLICT,
-            )
-
-        cutoff = get_retention_cutoff_date(get_ist_today())
-        month_start = datetime(export_obj.report_year, export_obj.report_month, 1).date()
-        is_expired = month_start < cutoff
-
-        updated = archive_month_for_organization(
-            organization=request.user.organization,
-            year=export_obj.report_year,
-            month=export_obj.report_month,
-            delete_after_archive=is_expired,
-        )
-        was_previously_sent = prev_status == AttendanceArchiveExport.EmailStatusChoices.SENT
-
-        if updated.email_status != AttendanceArchiveExport.EmailStatusChoices.SENT:
-            status_code = status.HTTP_400_BAD_REQUEST
-            detail = updated.failure_details or "Archive email delivery failed."
-        elif not updated.db_deleted and updated.failure_details:
-            status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-            if was_previously_sent:
-                detail = (
-                    f"Archive email was already sent previously to {updated.email_destination} "
-                    f"(no duplicate email sent), but attendance deletion failed: {updated.failure_details}"
-                )
-            else:
-                detail = (
-                    f"Archive email sent to {updated.email_destination}, "
-                    f"but attendance deletion failed: {updated.failure_details}"
-                )
-        elif was_previously_sent:
-            status_code = status.HTTP_200_OK
-            if not prev_deleted and updated.db_deleted:
-                detail = (
-                    f"Archive email was already sent previously to {updated.email_destination}; "
-                    "no duplicate email was sent and expired attendance data has now been deleted."
-                )
-            else:
-                detail = (
-                    f"Archive email was already sent previously to {updated.email_destination}; "
-                    "no duplicate email was sent."
-                )
-        else:
-            status_code = status.HTTP_200_OK
-            if updated.db_deleted:
-                detail = f"Archive email sent to {updated.email_destination} and expired attendance data deleted."
-            else:
-                detail = f"Archive email sent to {updated.email_destination}."
-
-        return Response(
-            {
-                "detail": detail,
-                "archive": AttendanceArchiveExportSerializer(updated).data,
-            },
-            status=status_code,
-        )
 
 
 class OrganizationAttendanceRuleView(APIView):

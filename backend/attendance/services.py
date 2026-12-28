@@ -3,6 +3,7 @@
 
 import calendar
 import hashlib
+import logging
 import math
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
@@ -16,7 +17,6 @@ from rest_framework import serializers
 
 from accounts.models import Employee, Organization, OrganizationLocation
 from attendance.models import (
-    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
@@ -28,6 +28,7 @@ from attendance.models import (
 )
 
 IST = ZoneInfo("Asia/Kolkata")
+logger = logging.getLogger(__name__)
 
 
 class ConfirmationRequiredError(Exception):
@@ -36,14 +37,6 @@ class ConfirmationRequiredError(Exception):
     def __init__(self, detail: str):
         super().__init__(detail)
         self.detail = detail
-
-
-class ArchivedMonthError(serializers.ValidationError):
-    """Raised when an attendance mutation targets a locked or archived month."""
-
-    def __init__(self, detail: str):
-        super().__init__(detail)
-        self.detail_message = detail
 
 
 def get_ist_now() -> datetime:
@@ -104,52 +97,6 @@ def acquire_month_attendance_lock(
                 "SELECT pg_advisory_xact_lock(%s)",
                 [lock_key],
             )
-
-
-def is_month_archived(
-    organization: Organization,
-    year: int,
-    month: int,
-) -> bool:
-    """
-    Returns True when the month is locked for archival or has already
-    been successfully emailed.
-
-    PROCESSING is treated as locked because the email outcome may be
-    uncertain. SENT is locked because the archive has been accepted
-    by the configured email backend.
-    """
-    return AttendanceArchiveExport.objects.filter(
-        organization=organization,
-        report_year=year,
-        report_month=month,
-        email_status__in=[
-            AttendanceArchiveExport.EmailStatusChoices.PROCESSING,
-            AttendanceArchiveExport.EmailStatusChoices.SENT,
-        ],
-    ).exists()
-
-
-def ensure_month_not_archived(
-    organization: Organization,
-    year: int,
-    month: int,
-    detail: Optional[str] = None,
-) -> None:
-    """
-    Raises ArchivedMonthError if the target month is currently being
-    archived or has already been emailed.
-    """
-    if is_month_archived(organization, year, month):
-        month_label = date(year, month, 1).strftime("%B %Y")
-
-        raise ArchivedMonthError(
-            detail
-            or (
-                f"Attendance for {month_label} is currently locked for archival "
-                "or has already been archived and emailed. It cannot be modified."
-            )
-        )
 
 
 def format_ist_24h(dt: Optional[datetime]) -> Optional[str]:
@@ -333,16 +280,6 @@ def record_official_attendance_event(
             ist_date.month,
         )
 
-        ensure_month_not_archived(
-            employee.organization,
-            ist_date.year,
-            ist_date.month,
-            (
-                f"Attendance for {ist_date.strftime('%B %Y')} has already "
-                "been archived and emailed, and cannot be recorded."
-            ),
-        )
-
         Employee.objects.select_for_update().get(pk=employee.pk)
 
         validate_event_eligibility(
@@ -411,7 +348,7 @@ def process_auto_absence(
     Marks employees who did not record Work Start as Full Day Absent
     after the working day ends (11:59 PM IST).
 
-    Skips organization holidays and archived/processing months.
+    Skips organization holidays.
     """
     current_ist = now_ist or get_ist_now()
     today_ist = current_ist.date()
@@ -446,9 +383,6 @@ def process_auto_absence(
                 target_date.year,
                 target_date.month,
             )
-
-            if is_month_archived(org, target_date.year, target_date.month):
-                continue
 
             if OrganizationHoliday.objects.filter(
                 organization=org,
@@ -608,7 +542,7 @@ def calculate_day_attendance_values(
     deduction_multiplier: int = 1,
 ) -> tuple[Decimal, Decimal, str]:
     """
-    Shared organization-aware calculation for both monthly summaries and Excel archives.
+    Shared organization-aware calculation for monthly attendance summaries.
     Returns (present_days, absent_days, status_code):
     - Holidays -> (0.0, 0.0, "HOLIDAY") regardless of weekday double rules
     - FULL_ABSENT -> (0.0, 1.0 * deduction_multiplier, "FULL_ABSENT")
@@ -828,16 +762,6 @@ def apply_manual_attendance_entry(
             owner.organization_id,
             target_date.year,
             target_date.month,
-        )
-
-        ensure_month_not_archived(
-            owner.organization,
-            target_date.year,
-            target_date.month,
-            (
-                f"Attendance for {target_date.strftime('%B %Y')} has already "
-                "been archived and emailed, and cannot be modified."
-            ),
         )
 
         if OrganizationHoliday.objects.filter(
@@ -1237,18 +1161,227 @@ def sync_notifications_on_work_outside_decision(
     return updated
 
 
+def _delete_expired_month_records(
+    organization_id: int,
+    start_date: date,
+    end_date: date,
+    has_audit_table: bool,
+) -> dict[str, int]:
+    """
+    Permanently deletes eligible attendance-related records for one
+    organization/month inside an active transaction.
+
+    OwnerNotification.work_outside_request uses on_delete=SET_NULL, so
+    Owner notification history is preserved while expired attendance data
+    is removed.
+    """
+    records_qs = AttendanceRecord.objects.filter(
+        organization_id=organization_id,
+        attendance_date__range=(start_date, end_date),
+    )
+    statuses_qs = AttendanceDailyStatus.objects.filter(
+        organization_id=organization_id,
+        attendance_date__range=(start_date, end_date),
+    )
+    requests_qs = WorkOutsideRequest.objects.filter(
+        organization_id=organization_id,
+        attendance_date__range=(start_date, end_date),
+    )
+    audits_qs = (
+        ManualAttendanceAudit.objects.filter(
+            organization_id=organization_id,
+            attendance_date__range=(start_date, end_date),
+        )
+        if has_audit_table
+        else None
+    )
+
+    _, rec_deleted = records_qs.delete()
+    _, status_deleted = statuses_qs.delete()
+    _, req_deleted = requests_qs.delete()
+    audit_count = 0
+    if audits_qs is not None:
+        _, audit_deleted = audits_qs.delete()
+        audit_count = audit_deleted.get(ManualAttendanceAudit._meta.label, 0)
+
+    return {
+        "records": rec_deleted.get(AttendanceRecord._meta.label, 0),
+        "statuses": status_deleted.get(AttendanceDailyStatus._meta.label, 0),
+        "requests": req_deleted.get(WorkOutsideRequest._meta.label, 0),
+        "audits": audit_count,
+    }
+
+
 def purge_expired_attendance(
     now_ist: Optional[datetime] = None,
     dry_run: bool = False,
 ) -> dict:
     """
-    Generates and validates the monthly archive in memory, emails it to
-    the verified Owner, and deletes expired attendance data only after
-    the configured email backend accepts the message.
-    """
-    from attendance.archival_service import archive_and_purge_expired_attendance
+    Permanently deletes attendance-related records strictly older than the
+    calendar-month retention cutoff (evaluated in Asia/Kolkata IST).
 
-    return archive_and_purge_expired_attendance(
-        now_ist=now_ist,
-        dry_run=dry_run,
+    Deletes atomically per (organization, year, month) while holding the
+    month advisory lock so concurrent writes are serialized and any failure
+    rolls back cleanly for safe retries.
+    """
+    current_ist = now_ist or get_ist_now()
+    today_ist = current_ist.date()
+    cutoff_exclusive_date = get_retention_cutoff_date(today_ist)
+
+    rec_qs = AttendanceRecord.objects.filter(
+        attendance_date__lt=cutoff_exclusive_date
     )
+    status_qs = AttendanceDailyStatus.objects.filter(
+        attendance_date__lt=cutoff_exclusive_date
+    )
+    wo_qs = WorkOutsideRequest.objects.filter(
+        attendance_date__lt=cutoff_exclusive_date
+    )
+
+    has_audit_table = (
+        ManualAttendanceAudit._meta.db_table
+        in connection.introspection.table_names()
+    )
+    audit_qs = (
+        ManualAttendanceAudit.objects.filter(
+            attendance_date__lt=cutoff_exclusive_date
+        )
+        if has_audit_table
+        else ManualAttendanceAudit.objects.none()
+    )
+
+    org_months: set[tuple[int, int, int]] = set()
+    for qs in (rec_qs, status_qs, wo_qs, audit_qs):
+        for org_id, attendance_date in qs.values_list(
+            "organization_id", "attendance_date"
+        ).distinct():
+            org_months.add(
+                (org_id, attendance_date.year, attendance_date.month)
+            )
+
+    affected_months = sorted(
+        {f"{year:04d}-{month:02d}" for _, year, month in org_months}
+    )
+
+    rec_count = rec_qs.count()
+    status_count = status_qs.count()
+    wo_count = wo_qs.count()
+    audit_count = audit_qs.count()
+    total_affected = rec_count + status_count + wo_count + audit_count
+
+    logger.info(
+        "Attendance retention cleanup started (dry_run=%s, evaluated_date=%s, "
+        "cutoff_exclusive_date=%s, affected_months=%s, eligible_records=%d, "
+        "eligible_daily_statuses=%d, eligible_work_outside_requests=%d, "
+        "eligible_manual_audits=%d, total_eligible=%d)",
+        dry_run,
+        today_ist.isoformat(),
+        cutoff_exclusive_date.isoformat(),
+        ", ".join(affected_months) if affected_months else "none",
+        rec_count,
+        status_count,
+        wo_count,
+        audit_count,
+        total_affected,
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "evaluated_date": today_ist.isoformat(),
+            "cutoff_exclusive_date": cutoff_exclusive_date.isoformat(),
+            "affected_months": affected_months,
+            "deleted_records": 0,
+            "deleted_daily_statuses": 0,
+            "deleted_work_outside_requests": 0,
+            "deleted_manual_audits": 0,
+            "would_delete_records": rec_count,
+            "would_delete_daily_statuses": status_count,
+            "would_delete_work_outside_requests": wo_count,
+            "would_delete_manual_audits": audit_count,
+            "total_affected_records": total_affected,
+            "errors": [],
+        }
+
+    deleted_records = 0
+    deleted_statuses = 0
+    deleted_requests = 0
+    deleted_audits = 0
+    errors: list[dict[str, str | int]] = []
+
+    for org_id, year, month in sorted(org_months):
+        _, num_days = calendar.monthrange(year, month)
+        start_date = date(year, month, 1)
+        end_date = date(year, month, num_days)
+        month_label = f"{year:04d}-{month:02d}"
+
+        try:
+            with transaction.atomic():
+                acquire_month_attendance_lock(org_id, year, month)
+                counts = _delete_expired_month_records(
+                    organization_id=org_id,
+                    start_date=start_date,
+                    end_date=end_date,
+                    has_audit_table=has_audit_table,
+                )
+        except Exception as exc:
+            logger.exception(
+                "Attendance retention cleanup failed for org_id=%s month=%s; "
+                "transaction rolled back and can be safely retried.",
+                org_id,
+                month_label,
+            )
+            errors.append(
+                {
+                    "organization_id": org_id,
+                    "month": month_label,
+                    "error": str(exc),
+                }
+            )
+            continue
+
+        deleted_records += counts["records"]
+        deleted_statuses += counts["statuses"]
+        deleted_requests += counts["requests"]
+        deleted_audits += counts["audits"]
+
+        logger.info(
+            "Attendance retention cleanup deleted org_id=%s month=%s "
+            "(records=%d, daily_statuses=%d, work_outside_requests=%d, manual_audits=%d)",
+            org_id,
+            month_label,
+            counts["records"],
+            counts["statuses"],
+            counts["requests"],
+            counts["audits"],
+        )
+
+    logger.info(
+        "Attendance retention cleanup finished (evaluated_date=%s, "
+        "cutoff_exclusive_date=%s, deleted_records=%d, deleted_daily_statuses=%d, "
+        "deleted_work_outside_requests=%d, deleted_manual_audits=%d, errors=%d)",
+        today_ist.isoformat(),
+        cutoff_exclusive_date.isoformat(),
+        deleted_records,
+        deleted_statuses,
+        deleted_requests,
+        deleted_audits,
+        len(errors),
+    )
+
+    return {
+        "dry_run": False,
+        "evaluated_date": today_ist.isoformat(),
+        "cutoff_exclusive_date": cutoff_exclusive_date.isoformat(),
+        "affected_months": affected_months,
+        "deleted_records": deleted_records,
+        "deleted_daily_statuses": deleted_statuses,
+        "deleted_work_outside_requests": deleted_requests,
+        "deleted_manual_audits": deleted_audits,
+        "would_delete_records": rec_count,
+        "would_delete_daily_statuses": status_count,
+        "would_delete_work_outside_requests": wo_count,
+        "would_delete_manual_audits": audit_count,
+        "total_affected_records": total_affected,
+        "errors": errors,
+    }

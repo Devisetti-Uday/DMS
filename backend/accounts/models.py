@@ -297,39 +297,6 @@ class AuthSession(models.Model):
         return f"Session({self.employee.name}, active={self.is_active})"
 
 
-class OrganizationEmailConfig(models.Model):
-    """Organization-level verified email configuration for monthly attendance Excel archives."""
-
-    organization = models.OneToOneField(
-        Organization,
-        on_delete=models.CASCADE,
-        related_name="email_config",
-    )
-    email = models.EmailField(max_length=254, blank=True, default="")
-    is_verified = models.BooleanField(default=False)
-    verified_at = models.DateTimeField(null=True, blank=True)
-    verification_code_hash = models.CharField(max_length=64, blank=True, default="")
-    verification_expires_at = models.DateTimeField(null=True, blank=True)
-    verification_attempts = models.PositiveSmallIntegerField(default=0)
-    updated_by = models.ForeignKey(
-        Employee,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="updated_email_configs",
-    )
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    @staticmethod
-    def hash_otp(code: str) -> str:
-        return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
-
-    def __str__(self):
-        status_label = "verified" if self.is_verified else "unverified"
-        return f"{self.organization.name} Email({self.email or 'none'}, {status_label})"
-
-
 class AppRelease(models.Model):
     """Backend-managed Android APK release metadata for optional/mandatory in-app updates."""
 
