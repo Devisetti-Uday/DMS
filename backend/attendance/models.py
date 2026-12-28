@@ -308,68 +308,6 @@ class OwnerNotification(models.Model):
         return f"Notification({self.recipient.name}, {self.title}, read={self.is_read})"
 
 
-class AttendanceArchiveExport(models.Model):
-    """Tracks monthly archive verification, email delivery, and database deletion."""
-
-    class EmailStatusChoices(models.TextChoices):
-        PENDING = "PENDING", "Pending"
-        PROCESSING = "PROCESSING", "Processing"
-        SENT = "SENT", "Sent"
-        FAILED = "FAILED", "Failed"
-        MISSING_OR_UNVERIFIED = "MISSING_OR_UNVERIFIED", "Missing or Unverified Email"
-
-    organization = models.ForeignKey(
-        Organization,
-        on_delete=models.CASCADE,
-        related_name="archive_exports",
-    )
-    report_year = models.PositiveIntegerField()
-    report_month = models.PositiveSmallIntegerField()
-    file_name = models.CharField(max_length=255)
-    file_sha256 = models.CharField(max_length=64, blank=True, default="")
-    file_size_bytes = models.PositiveIntegerField(default=0)
-    employee_count = models.PositiveIntegerField(default=0)
-    attendance_record_count = models.PositiveIntegerField(default=0)
-    daily_status_count = models.PositiveIntegerField(default=0)
-    manual_audit_count = models.PositiveIntegerField(default=0)
-    work_outside_request_count = models.PositiveIntegerField(default=0)
-    total_present_days_sum = models.DecimalField(max_digits=10, decimal_places=1, default=0)
-    total_absent_days_sum = models.DecimalField(max_digits=10, decimal_places=1, default=0)
-    email_destination = models.EmailField(max_length=254, blank=True, default="")
-    email_status = models.CharField(
-        max_length=32,
-        choices=EmailStatusChoices.choices,
-        default=EmailStatusChoices.PENDING,
-    )
-    email_sent_at = models.DateTimeField(null=True, blank=True)
-    archive_verified = models.BooleanField(default=False)
-    db_deleted = models.BooleanField(default=False)
-    db_deleted_at = models.DateTimeField(null=True, blank=True)
-    failure_details = models.TextField(blank=True, default="")
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["-report_year", "-report_month", "organization__name"]
-        constraints = [
-            models.UniqueConstraint(
-                fields=["organization", "report_year", "report_month"],
-                name="uniq_org_archive_year_month",
-            ),
-            models.CheckConstraint(
-                condition=Q(report_month__gte=1, report_month__lte=12),
-                name="valid_archive_report_month",
-            ),
-        ]
-        indexes = [
-            models.Index(fields=["organization", "report_year", "report_month"]),
-            models.Index(fields=["email_status", "db_deleted"]),
-        ]
-
-    def __str__(self):
-        return f"Archive({self.organization.name}, {self.report_year}-{self.report_month:02d}, deleted={self.db_deleted})"
-
-
 class OrganizationAttendanceRule(models.Model):
     """Organization-specific weekday absence deduction multiplier rules (Normal=1x, Double=2x)."""
 

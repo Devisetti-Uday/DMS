@@ -8,7 +8,6 @@ from accounts.models import (
     DeviceInstallation,
     Employee,
     Organization,
-    OrganizationEmailConfig,
     OrganizationLocation,
     OrganizationQR,
 )
@@ -84,12 +83,6 @@ class DeviceInstallationAdmin(admin.ModelAdmin):
 class AuthSessionAdmin(admin.ModelAdmin):
     list_display = ("employee", "organization", "is_active", "created_at", "expires_at")
     list_filter = ("is_active", "organization")
-
-
-@admin.register(OrganizationEmailConfig)
-class OrganizationEmailConfigAdmin(admin.ModelAdmin):
-    list_display = ("organization", "email", "is_verified", "verified_at", "updated_at")
-    list_filter = ("is_verified",)
 
 
 @admin.register(AppRelease)

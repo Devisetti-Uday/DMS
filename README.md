@@ -1,10 +1,8 @@
 # Distributor Management System (DMS)
 
-A full-stack, multi-organization **Distributor Management System** for managing employees, attendance, attendance approvals, reporting, notifications, and monthly attendance archives.
+A full-stack, multi-organization **Distributor Management System** for managing employees, attendance, work-outside approvals, reporting, in-app notifications, and scheduled attendance retention cleanup.
 
-DMS consists of a Flutter Android application and a REST API backend. The backend is being migrated from Django to **Java 21 + Spring Boot**, while retaining the existing PostgreSQL database model and mobile application workflows.
-
-> **Project status:** The Spring Boot migration has been implemented and passed the current automated backend and Flutter test suites, as well as a local PostgreSQL smoke test. Production cutover and Oracle Cloud deployment are separate pending steps. Do not treat the Spring Boot backend as production-deployed until the migration, environment, and end-to-end checks are completed.
+DMS consists of a **Flutter** Android application and a **Django + Django REST Framework** backend backed by **PostgreSQL**.
 
 ---
 
@@ -19,84 +17,67 @@ DMS consists of a Flutter Android application and a REST API backend. The backen
 - [How attendance works](#how-attendance-works)
 - [Attendance deduction rules](#attendance-deduction-rules)
 - [Authentication and device security](#authentication-and-device-security)
-- [Attendance retention and archival](#attendance-retention-and-archival)
+- [Attendance retention cleanup](#attendance-retention-cleanup)
 - [Local development setup](#local-development-setup)
 - [Configuration](#configuration)
 - [Running the backend](#running-the-backend)
 - [Running the Flutter application](#running-the-flutter-application)
 - [Testing](#testing)
 - [Docker and deployment](#docker-and-deployment)
-- [Database migration notes](#database-migration-notes)
 - [API overview](#api-overview)
 - [Security and operational notes](#security-and-operational-notes)
-- [Known status and future work](#known-status-and-future-work)
+- [Documentation](#documentation)
 
 ---
 
 ## Overview
 
-Distributor businesses often need a consistent way to manage employee attendance across an organization. Manual attendance registers and disconnected spreadsheets make it difficult to track daily attendance, review employee activity, handle off-site work, and prepare monthly records.
+DMS provides a centralized, organization-isolated platform for distributor businesses to manage employee attendance and day-to-day workflows from a mobile application:
 
-DMS provides a centralized, organization-aware system in which owners and computer operators can manage employee workflows while employees record attendance through the mobile application.
+- Multiple organizations with isolated tenant data.
+- Role-based access control (`OWNER`, `COMPUTER_OPERATOR`, `EMPLOYEE`).
+- QR-based attendance with 100-meter GPS proximity validation.
+- Manual attendance entry and corrections with an immutable audit trail.
+- Work-outside requests with Owner approval and persistent in-app notifications.
+- Monthly attendance summaries and employee reports.
+- Automated calendar-month attendance retention cleanup directly in PostgreSQL.
 
-The system is designed around:
-
-- Multiple organizations with isolated data.
-- Role-based access control.
-- QR-based attendance with location validation.
-- Manual attendance correction with an audit trail.
-- Owner review of work-outside requests.
-- Monthly reporting and attendance archival.
-- A mobile application that communicates with the backend through REST APIs.
+Email features (SMTP delivery, organization email settings, OTP verification, test emails, Excel archives, and archive email retries) are intentionally not part of this application.
 
 ## Core capabilities
 
 ### Organization and employee management
 
-- Organization-scoped employee records.
-- Owner, computer operator, and employee roles.
-- Employee creation and management by authorized users.
-- Organization settings and location configuration.
-- Organization-specific QR attendance configuration.
-- Organization-specific attendance deduction rules.
+- Organization-scoped employee accounts (`OWNER`, `COMPUTER_OPERATOR`, `EMPLOYEE`).
+- Employee creation, editing, deactivation, password resets, and device resets by Owners.
+- Organization reference GPS location (100-meter radius).
+- Organization-specific QR code display and regeneration.
+- Organization-specific weekday absence deduction rules.
+- Organization holiday management.
 
 ### Attendance
 
-- QR-based employee check-in.
-- Camera-based QR scanning in the mobile application.
-- Location validation against the organization's configured location.
-- A 100-metre validation radius.
-- GPS coordinates are used for validation and are not stored as attendance history.
-- Work-start, lunch-start, lunch-end, and work-end actions.
-- Daily attendance status and monthly summaries.
-- Manual attendance entry and correction for current and historical dates.
-- Full-day and half-day manual attendance.
-- Manual attendance audit records.
-- Automatic absence processing for employees who have no work-start record for the applicable day.
-- Organization holidays.
-- Owner attendance monitoring, excluding the owner from employee attendance monitoring.
+- Camera-based QR scanning in the Flutter mobile application.
+- Location validation against the organization's configured reference coordinates (100-meter radius).
+- Employee GPS coordinates are used only for validation and are not stored.
+- Fixed sequence enforcement across `WORK_START`, `LUNCH_START`, `LUNCH_END`, and `WORK_END`.
+- Daily attendance status and monthly attendance summaries.
+- Owner manual attendance entry/correction for current and historical dates within the retention window (Full-Day Absent, Half-Day Absent, or Normal timings) with `ManualAttendanceAudit` history.
+- Automatic absence processing after `23:59 IST` for employees without a `WORK_START` record (skipping holidays and excluding Owners).
+- Owner attendance monitoring (Owners are excluded from employee attendance counts and reports).
 
-### Work Outside
+### Work Outside and in-app notifications
 
-- Employees can submit requests to work outside the organization premises.
-- Owners can review requests and approve or reject them.
-- Owner notifications support review of pending requests.
-
-### Reporting and archives
-
-- Employee attendance reports and monthly summaries.
-- Excel archive exports.
-- Email delivery of monthly archive files.
-- Retry handling for archive email failures.
-- Archive verification and safeguards against duplicate/concurrent processing.
-- Attendance retention based on calendar months.
+- Employees and Computer Operators can submit Work Outside requests with an optional reason.
+- Requests remain `PENDING` without marking official attendance until reviewed by an Owner.
+- Approving a request records official attendance; rejecting leaves attendance unmarked.
+- Persistent PostgreSQL-backed in-app `OwnerNotification` records notify Owners of pending requests and sync read/handled status on decision.
 
 ### Other application features
 
-- In-app calculator.
-- Notifications.
-- App release/update support.
-- Role-aware navigation and screens.
+- INR cash denomination calculator.
+- Backend-managed Android APK release/update checks (`/api/v1/app/version/`).
+- Role-aware Flutter navigation and read-only profile screens.
 
 ---
 
@@ -104,13 +85,11 @@ The system is designed around:
 
 | Role | Main responsibilities |
 |---|---|
-| **OWNER** | Organization administration, employee management, settings, attendance monitoring, holidays, attendance rules, work-outside decisions, notifications, and archive operations. |
-| **COMPUTER_OPERATOR** | Authorized day-to-day employee and attendance operations, subject to role permissions. |
-| **EMPLOYEE** | Personal attendance workflows, work-outside requests, and access to permitted personal attendance information. |
+| **OWNER** | Organization administration, employee management, password/device resets, attendance monitoring, manual attendance, holidays, attendance rules, work-outside decisions, in-app notifications, QR/location settings, and app release management. |
+| **COMPUTER_OPERATOR** | Personal attendance workflows, work-outside requests, calculator, and read-only profile with monthly attendance summary. |
+| **EMPLOYEE** | Personal attendance workflows, work-outside requests, calculator, and read-only profile with monthly attendance summary. |
 
-Authorization is enforced by the backend. Hiding a button or screen in Flutter is not considered a security boundary.
-
-All organization-owned records must be accessed within the authenticated user's organization context.
+Authorization is enforced on the Django backend (`accounts/permissions.py`). All organization-owned records are scoped to the authenticated user's organization.
 
 ---
 
@@ -118,37 +97,26 @@ All organization-owned records must be accessed within the authenticated user's 
 
 ### Mobile application
 
-- Flutter
-- Dart
-- Android
-- REST API integration
-- QR scanning and camera access
-- Location services for attendance validation
+- Flutter & Dart (`sdk: ">=3.4.0 <4.0.0"`)
+- Android (`min_sdk_android: 23` for launcher icons; APK distributed via release signing)
+- `http`, `provider`, `flutter_secure_storage`, `shared_preferences`, `uuid`, `geolocator`, `mobile_scanner`, `intl`
 
 ### Backend
 
-- Java 21
-- Spring Boot 3.4.2
-- Spring Web
-- Spring Security
-- Spring Data JPA / Hibernate
-- Bean Validation
-- Maven
-- Flyway database migrations
-- PostgreSQL JDBC driver
-- Apache POI for Excel generation
-- ZXing for QR-related functionality
-- Spring Mail for email delivery
-- Spring Scheduler for scheduled backend tasks
+- Python 3.13
+- Django (`>=5.1,<5.2`)
+- Django REST Framework (`>=3.15,<3.16`)
+- `psycopg[binary]` (`>=3.2,<3.3`) and `dj-database-url` (`>=2.2,<3.0`)
+- `django-cors-headers`, `whitenoise`, `gunicorn`, `python-dotenv`
+- `qrcode` and `Pillow` (for organization QR code PNG generation)
+- `APScheduler` (for optional in-process or dedicated Docker scheduling)
 
 ### Database and infrastructure
 
-- PostgreSQL
-- Neon PostgreSQL for the existing hosted database
-- Docker and Docker Compose
-- Nginx reverse proxy configuration
-- Oracle Cloud VM is the planned Spring Boot hosting target
-- GitHub Actions for CI and Android build workflows
+- PostgreSQL (PostgreSQL 16 in Docker/CI; Neon PostgreSQL supported via `DATABASE_URL`)
+- SQLite option (`USE_SQLITE=True`) for local testing/development
+- Render (`deploy/render.yaml`) or Docker Compose (`deploy/docker-compose.yml`, `deploy/docker-compose.prod.yml`) + Nginx (`deploy/nginx.conf`)
+- GitHub Actions for CI/signed APK builds (`.github/workflows/ci-and-apk.yml`) and scheduled jobs (`.github/workflows/attendance-cron.yml`)
 
 ---
 
@@ -162,97 +130,75 @@ All organization-owned records must be accessed within the authenticated user's 
                                │ HTTPS / REST
                                ▼
                   ┌──────────────────────────┐
-                  │       Nginx Proxy        │
-                  │   TLS termination       │
+                  │  Nginx Proxy / Render    │
+                  │   TLS termination        │
                   └────────────┬─────────────┘
                                │
                                ▼
                   ┌──────────────────────────┐
-                  │    Spring Boot API       │
+                  │  Django + DRF Backend    │
+                  │  (Gunicorn WSGI server)  │
                   │                          │
-                  │  Controllers             │
-                  │  Services                │
-                  │  Repositories / JPA      │
-                  │  Spring Security         │
-                  │  Scheduled jobs          │
-                  │  Excel / Email services  │
+                  │  accounts/               │
+                  │  attendance/             │
+                  │  dms_config/             │
                   └────────────┬─────────────┘
-                               │ JDBC
+                               │ psycopg / SQL
                                ▼
                   ┌──────────────────────────┐
                   │    PostgreSQL / Neon     │
                   └──────────────────────────┘
 ```
 
-The Spring Boot backend is structured as a modular monolith. Feature areas are separated into packages, but they run as one application and use one relational database.
-
 ### Backend request flow
 
-1. Flutter sends an HTTPS request to the REST API.
-2. Spring Security and the device-session filter validate the request.
-3. The authenticated employee and organization context are established.
-4. The controller validates the request and delegates to a service.
-5. The service applies business rules and uses repositories for database access.
-6. The API returns a JSON response.
+1. Flutter sends an HTTPS request to `/api/v1/...`.
+2. `DeviceSessionAuthentication` validates the `Bearer` token (and optional `X-Installation-UUID` header) against `AuthSession` and `DeviceInstallation`.
+3. DRF permissions (`IsOrganizationMember` or `IsOwner`) enforce role and organization isolation.
+4. Views validate payloads with serializers and call domain logic in `attendance/services.py` or account views.
+5. Responses are returned as JSON (`JSONRenderer`).
 
 ---
 
 ## Repository structure
 
-The main repository is organized approximately as follows:
-
 ```text
-DMS/
+dms-django-main/
 ├── .github/
 │   └── workflows/
-│       └──                 # CI and Android build workflows
-│
-├── mobile/
-│   ├── lib/                # Flutter application source
-│   ├── test/               # Flutter tests
-│   ├── android/            # Android project and build configuration
-│   └── pubspec.yaml
-│
-├── springboot-backend/
-│   ├── src/
-│   │   ├── main/
-│   │   │   ├── java/com/dms/
-│   │   │   │   ├── appupdates/
-│   │   │   │   ├── attendance/
-│   │   │   │   ├── auth/
-│   │   │   │   ├── cli/
-│   │   │   │   ├── common/
-│   │   │   │   ├── config/
-│   │   │   │   ├── email/
-│   │   │   │   ├── employees/
-│   │   │   │   ├── exception/
-│   │   │   │   ├── health/
-│   │   │   │   ├── holidays/
-│   │   │   │   ├── notifications/
-│   │   │   │   ├── organizations/
-│   │   │   │   ├── scheduler/
-│   │   │   │   ├── security/
-│   │   │   │   └── workoutsiderequests/
-│   │   │   └── resources/
-│   │   │       └── db/migration/
-│   │   └── test/
-│   ├── Dockerfile
-│   └── pom.xml
-│
+│       ├── attendance-cron.yml    # Scheduled auto-absence and monthly retention cleanup
+│       └── ci-and-apk.yml         # Backend PostgreSQL tests, Flutter checks, signed APK
+├── backend/
+│   ├── accounts/                  # Organizations, Employees, AuthSessions, DeviceInstallation,
+│   │   ├── management/commands/   #   seed_demo_org, recover_owner_device
+│   │   └── migrations/            # Django migrations
+│   ├── attendance/                # Records, DailyStatus, WorkOutside, Holidays, Rules,
+│   │   ├── management/commands/   #   process_auto_absence, purge_attendance_retention,
+│   │   │                          #   run_attendance_scheduler
+│   │   └── migrations/            # Django migrations
+│   ├── dms_config/                # Django settings, URLs, WSGI/ASGI
+│   ├── .env.example
+│   ├── manage.py
+│   ├── Procfile
+│   └── requirements.txt
 ├── deploy/
-│   ├── docker-compose.yml
-│   └── nginx.conf
-│
+│   ├── docker-compose.yml         # Local Docker stack (PostgreSQL + backend)
+│   ├── docker-compose.prod.yml    # Production Docker stack (+ optional scheduler & nginx profiles)
+│   ├── Dockerfile
+│   ├── entrypoint.sh
+│   ├── nginx.conf
+│   └── render.yaml                # Render web + cron blueprint
 ├── docs/
-│   └── springboot/
-│       ├── API_MAPPING.md
-│       ├── DATABASE_MIGRATION_GUIDE.md
-│       └── DEPLOYMENT_OCI_DOCKER.md
-│
+│   ├── API_DOCUMENTATION.md
+│   ├── SETUP_AND_DEPLOYMENT.md
+│   └── TESTING.md
+├── mobile/
+│   ├── android/                   # Android project & signing template
+│   ├── lib/                       # Flutter source (core, models, providers, screens, widgets)
+│   ├── test/                      # Flutter widget tests
+│   └── pubspec.yaml
 └── README.md
 ```
-
-Some generated files, local environment files, signing material, and build outputs are intentionally excluded from Git.
 
 ---
 
@@ -260,82 +206,110 @@ Some generated files, local environment files, signing material, and build outpu
 
 ### QR attendance
 
-1. The employee opens the attendance screen.
-2. The application requests camera access and scans the organization's QR code.
-3. The application obtains the current location for validation.
-4. The backend validates the QR/organization context and the location requirement.
-5. The backend records the permitted attendance action.
-6. The employee can continue through the applicable workday actions.
+1. The employee scans the organization's QR code using the mobile camera.
+2. The app reads the current GPS location and submits it with the scanned token.
+3. The backend checks the Haversine distance against `OrganizationLocation` (`ATTENDANCE_RADIUS_METERS = 100.0`) without storing employee coordinates, verifies `OrganizationQR.qr_token`, and enforces event sequence rules.
+4. Valid requests insert an `AttendanceRecord` (and create/update `AttendanceDailyStatus` on `WORK_START`).
 
-Location is used to validate proximity to the configured organization location. DMS does not retain the employee's GPS coordinates as attendance history.
+### Attendance sequence rules
 
-### Attendance actions
-
-The attendance workflow supports:
-
-- Work start
-- Lunch start
-- Lunch end
-- Work end
-
-The backend validates the order and state of attendance actions rather than relying only on the mobile interface.
+- `WORK_START` must be recorded before any other event.
+- `WORK_END` cannot be recorded before `WORK_START`.
+- `LUNCH_END` cannot be recorded before `LUNCH_START`.
+- Lunch events are independent of `WORK_END` (`WORK_END` is allowed without lunch events).
+- Duplicate events on the same IST date are blocked.
 
 ### Automatic absence
 
-A scheduled process can mark an employee absent when the employee has no qualifying work-start record for the applicable date. Scheduled processing must be configured carefully so it does not conflict with another active scheduler or deployment.
+`process_auto_absence` marks active non-Owner employees who have no `WORK_START` record (and no existing status) as `FULL_ABSENT` (`AUTO_ABSENCE`) after `23:59 IST`, skipping organization holidays. Employees created after the target date are skipped.
 
 ### Manual attendance
 
-Authorized users can record or correct attendance for current and past dates. Manual changes support full-day and half-day attendance and are recorded in an audit trail.
+Owners can enter or update attendance for current or historical dates within the retention window. Changes to QR or Work Outside-verified timings are protected from overwriting, Full-Day Absent and status changes require confirmation, and every edit records a `ManualAttendanceAudit` entry.
 
 ---
 
 ## Attendance deduction rules
 
-Each organization can configure its own weekday deduction mode.
+Each organization configures independent weekday rules (`OrganizationAttendanceRule`):
 
 | Mode | Full-day absence | Half-day absence |
 |---|---:|---:|
-| NORMAL | 1 day | 0.5 day |
-| DOUBLE | 2 days | 1 day |
+| `NORMAL` | 1 day | 0.5 day |
+| `DOUBLE` | 2 days | 1 day |
 
-- Each weekday can independently be configured as `NORMAL` or `DOUBLE`.
-- All weekdays default to `NORMAL`.
-- Rules are organization-specific.
-- Only the Owner can view or modify these rules.
-- Holidays are not affected by weekday deduction multipliers.
+- All seven weekdays default to `NORMAL`.
+- Only Owners can view or modify rules (`/api/v1/attendance/rules/`).
+- Holidays always count as `0` present / `0` absent regardless of weekday rules.
 
 ---
 
 ## Authentication and device security
 
-The API uses authenticated sessions and device-installation identity.
-
-- Passwords are verified using a password encoder compatible with the existing Django password format.
-- Authenticated API requests use a bearer token.
-- The mobile client sends an installation identifier using `X-Installation-UUID`.
-- Sessions are associated with an employee, organization, and device installation.
-- Session validation checks whether a session is active and valid.
-- Employee and computer-operator device access is restricted according to the device-binding policy.
-- Owner-controlled employee device reset and administrator recovery are supported.
-
-**Owner device-switch policy:** The desired policy is for a new Owner login on another device to revoke the previous Owner session and move the Owner's device binding to the new installation. This policy is a planned follow-up change and should not be assumed to be active until implemented and tested. Do not confuse this with the current employee/computer-operator single-device restriction.
+- Passwords are hashed and verified with Django's authentication framework (`AUTH_USER_MODEL = "accounts.Employee"`, minimum length 6).
+- Authenticated requests use `Authorization: Bearer <token>`.
+- The mobile client sends a persistent installation identifier in `installation_uuid` at login and can include `X-Installation-UUID` on requests (validated against the session's bound `DeviceInstallation` when present).
+- Each `DeviceInstallation` is bound to one employee and cannot be used to switch accounts (`403 Forbidden`).
+- **Owner policy:** Logging in on a new device replaces all previous active Owner sessions and releases previous device installations, keeping the new installation active.
+- **Employee & Computer Operator policy:** Only one active device installation/session is permitted at a time; a login attempt from another device returns `409 Conflict` (`ACTIVE_SESSION_EXISTS`).
+- **Reset & recovery:** Owners can reset an employee's device binding via `POST /api/v1/employees/<id>/reset-device/`. Locked-out Owners (or accounts via `--allow-any-role`) can be recovered via `python manage.py recover_owner_device`.
+- Session lifetime defaults to `30` days (`SESSION_EXPIRY_DAYS`).
 
 ---
 
-## Attendance retention and archival
+## Attendance retention cleanup
 
-DMS is designed to retain a rolling three-calendar-month attendance window.
+DMS retains **3 full prior calendar months** of attendance data, evaluated in `Asia/Kolkata` (IST).
 
-Before old attendance data is purged:
+The exclusive cutoff date (`get_retention_cutoff_date()` in `backend/attendance/services.py`) is the **1st day of `(current_month - 3)`**:
 
-1. The applicable organization/month archive is prepared.
-2. Attendance records are exported to an Excel file.
-3. The archive is emailed using the configured mail service.
-4. Archive processing records its status for verification and retry.
-5. Retention cleanup removes eligible old attendance data after the archival workflow permits it.
+- On April 30 → cutoff `< Jan 1` (January retained)
+- On May 1 → cutoff `< Feb 1` (January permanently deleted; Feb, Mar, Apr retained)
+- On June 1 → cutoff `< Mar 1` (February permanently deleted; Mar, Apr, May retained)
+- On July 1 → cutoff `< Apr 1` (March permanently deleted; Apr, May, Jun retained)
 
-Archive and cleanup operations must be idempotent and protected against concurrent duplicate processing. Verify scheduler configuration before enabling scheduled jobs in a new deployment.
+When executed, `purge_attendance_retention`:
+
+1. Logs the IST evaluation date, exclusive cutoff date, affected months, and eligible row counts.
+2. When `--dry-run` is passed, previews counts and exits without deleting any data.
+3. Permanently deletes eligible rows strictly older than the cutoff date across the 4 attendance tables:
+   - `AttendanceRecord`
+   - `AttendanceDailyStatus`
+   - `WorkOutsideRequest` (`OwnerNotification.work_outside_request` uses `on_delete=SET_NULL`, preserving in-app notification history)
+   - `ManualAttendanceAudit`
+4. Runs each `(organization, year, month)` inside its own `transaction.atomic()` block while holding the PostgreSQL transaction-scoped advisory lock (`pg_advisory_xact_lock`).
+5. On error, logs the exception, rolls back that organization/month transaction cleanly so retries are safe and idempotent, continues processing remaining months, and exits non-zero (`CommandError`).
+6. Leaves recent attendance data, holidays, employees, organizations, QR configs, and Owner notifications untouched.
+
+### Manual retention commands
+
+From `backend/`:
+
+```bash
+# Preview eligible deletions without modifying data
+python manage.py purge_attendance_retention --dry-run
+
+# Preview for a specific IST date
+python manage.py purge_attendance_retention --date 2026-05-01 --dry-run
+
+# Permanently delete eligible expired records
+python manage.py purge_attendance_retention
+```
+
+### Scheduled execution
+
+Only **one** scheduling mechanism should be active per environment to avoid duplicate runs:
+
+- **GitHub Actions** (`.github/workflows/attendance-cron.yml`):
+  - Auto-absence: daily at `19:05 UTC` (`00:35 IST`) → `python manage.py process_auto_absence`
+  - Retention cleanup: monthly on the 1st at `00:15 UTC` (`05:45 IST`) → `python manage.py purge_attendance_retention`
+- **Render Blueprint** (`deploy/render.yaml`):
+  - Auto-absence: daily at `18:29 UTC` (`23:59 IST`) → `python manage.py process_auto_absence`
+  - Retention cleanup: monthly on the 1st at `00:05 UTC` (`05:35 IST`) → `python manage.py purge_attendance_retention`
+- **Dedicated Docker scheduler** (`deploy/docker-compose.prod.yml --profile scheduler`):
+  - Runs `python manage.py run_attendance_scheduler` (`23:59 IST` daily auto-absence, `00:15 IST` day 1 monthly retention cleanup).
+- **Optional in-process scheduler** (`ENABLE_IN_PROCESS_SCHEDULER=True` in `backend/attendance/apps.py`):
+  - `23:59 IST` daily auto-absence, `00:05 IST` day 1 monthly retention cleanup (keep `False` when using GitHub Actions, Render cron, or the dedicated Docker scheduler).
 
 ---
 
@@ -343,16 +317,11 @@ Archive and cleanup operations must be idempotent and protected against concurre
 
 ### Prerequisites
 
-Install the following tools:
-
-- Java 21 JDK
-- Maven 3.9+ (the project has been verified with Maven 3.10.3)
-- PostgreSQL 16, or access to a compatible PostgreSQL database
-- Flutter SDK compatible with the project's Flutter configuration
-- Android Studio / Android SDK for Android builds
+- Python 3.13
+- PostgreSQL 16 (or SQLite via `USE_SQLITE=True` for quick local checks/tests)
+- Flutter SDK (`>=3.4.0 <4.0.0` Dart constraint; CI uses Flutter `3.50.2`) and Android SDK
 - Git
-
-Docker is optional for local development but is used by the deployment configuration.
+- Docker (optional, for containerized local/production runs)
 
 ### 1. Clone the repository
 
@@ -361,68 +330,43 @@ git clone https://github.com/Devisetti-Uday/DMS.git
 cd DMS
 ```
 
-Use the Spring Boot migration branch while that branch remains the active development branch:
-
-```bash
-git checkout feature/springboot-migration
-```
-
 ### 2. Configure the backend environment
 
-Create the local environment file using the example:
-
 ```bash
-cd springboot-backend
-```
-
-If the repository contains an environment template:
-
-```bash
+cd backend
 cp .env.example .env
 ```
 
-On Windows PowerShell, use:
+On Windows PowerShell:
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Edit `.env` locally and configure the database and other required settings. Never commit this file or share its secret values.
+Edit `backend/.env` with your local values. Never commit `.env` or secret credentials.
 
-The backend expects a JDBC PostgreSQL URL, for example:
-
-```text
-jdbc:postgresql://HOST:5432/DATABASE?sslmode=require
-```
-
-Do not use a `postgres://` URL unless the application configuration explicitly converts it to JDBC format.
-
-### 3. Prepare a database
-
-For local development, create a dedicated PostgreSQL database. Do not point local experiments at a production database.
-
-Example using PostgreSQL:
-
-```sql
-CREATE DATABASE dms_local;
-```
-
-Configure the database URL, username, and password in the backend environment.
-
-### 4. Build and test the backend
-
-From `springboot-backend/`:
+### 3. Install dependencies and apply migrations
 
 ```bash
-mvn clean verify
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python manage.py migrate
 ```
 
-### 5. Configure Flutter
+### 4. Seed an initial organization and Owner (optional, local/initial setup)
 
-From the repository root:
+`seed_demo_org` prompts interactively for organization name, Owner details, password, and optional coordinates:
 
 ```bash
-cd mobile
+python manage.py seed_demo_org
+```
+
+### 5. Install Flutter dependencies
+
+```bash
+cd ../mobile
 flutter pub get
 ```
 
@@ -430,60 +374,75 @@ flutter pub get
 
 ## Configuration
 
-The exact set of required variables is defined by the backend configuration and `.env.example`. Common settings include:
+Variables referenced by `backend/.env.example` and `backend/dms_config/settings.py`:
 
-| Variable | Purpose |
-|---|---|
-| `DMS_DB_URL` | JDBC URL for PostgreSQL |
-| `DMS_DB_USER` | Database username |
-| `DMS_DB_PASSWORD` | Database password |
-| `DATABASE_URL` | Optional fallback database URL if supported by the active configuration; use JDBC format |
-| `DMS_DDL_AUTO` | Hibernate schema behavior; use `validate` for a database whose schema is managed by migrations |
-| `DMS_FLYWAY_ENABLED` | Enables/disables Flyway migrations |
-| `DMS_FLYWAY_BASELINE_ON_MIGRATE` | Flyway baseline behavior for an existing schema; review before using against an existing database |
-| `DMS_CORS_ALLOWED_ORIGINS` | Allowed frontend origins, where applicable |
-| `DMS_SCHEDULER_ENABLED` | Enables/disables scheduled backend tasks |
-| `DMS_*` mail settings | SMTP host, port, username, password, sender, and related configuration |
-| `PORT` | Server port; local default is `8000` |
-| `TIME_ZONE` | Application time zone; use `Asia/Kolkata` for the current deployment context |
+| Variable | Default in `settings.py` | Purpose |
+|---|---|---|
+| `SECRET_KEY` | `dev-insecure-change-me-in-production` | Django cryptographic secret key (override in production) |
+| `DEBUG` | `False` | Enable Django debug mode (`True`/`False`) |
+| `ALLOWED_HOSTS` | `localhost,127.0.0.1,10.0.2.2` | Comma-separated allowed hostnames |
+| `USE_SQLITE` | `False` | Use local `backend/db.sqlite3` instead of PostgreSQL |
+| `DATABASE_URL` | *(unset)* | PostgreSQL connection URL (parsed by `dj-database-url`, e.g. Neon) |
+| `DB_NAME` | `dms_db` | PostgreSQL database name (used when `DATABASE_URL` and `USE_SQLITE` are unset) |
+| `DB_USER` | `dms_user` | PostgreSQL username |
+| `DB_PASSWORD` | `dms_password` | PostgreSQL password |
+| `DB_HOST` | `localhost` | PostgreSQL host |
+| `DB_PORT` | `5432` | PostgreSQL port |
+| `STATIC_ROOT` | `backend/staticfiles` | Collected static files directory (served via WhiteNoise) |
+| `CORS_ALLOW_ALL_ORIGINS` | `False` | Allow all CORS origins (`True`/`False`) |
+| `CORS_ALLOWED_ORIGINS` | *(empty)* | Comma-separated allowed CORS origins |
+| `CSRF_TRUSTED_ORIGINS` | *(empty)* | Comma-separated trusted CSRF origins |
+| `SESSION_EXPIRY_DAYS` | `30` | Auth session expiry duration in days |
+| `ENABLE_IN_PROCESS_SCHEDULER` | `False` | Start APScheduler inside the web process (`False` recommended with external cron/scheduler) |
+| `SECURE_SSL_REDIRECT` | `False` | Redirect HTTP requests to HTTPS |
+| `SECURE_HSTS_SECONDS` | `0` | HTTP Strict Transport Security max-age |
+| `SESSION_COOKIE_SECURE` | `False` | Mark session cookies as HTTPS-only (`True` in production) |
+| `CSRF_COOKIE_SECURE` | `False` | Mark CSRF cookies as HTTPS-only (`True` in production) |
 
-The exact variable names and defaults must be checked against `springboot-backend/src/main/resources/application.yml` and `.env.example` before deployment.
+Notes:
+- `TIME_ZONE` is hard-coded to `"Asia/Kolkata"` in `backend/dms_config/settings.py` (deployment manifests also pass `TIME_ZONE=Asia/Kolkata` explicitly).
+- `ATTENDANCE_RADIUS_METERS` is fixed at `100.0` in `backend/dms_config/settings.py`.
+- `deploy/entrypoint.sh` also reads `RUN_MIGRATIONS_ON_START` and `RUN_COLLECTSTATIC_ON_START` (both default to `true`).
+- Flutter accepts `--dart-define=DMS_API_BASE_URL=<url>` at build/run time (defaults to `http://10.0.2.2:8000/api/v1` in `mobile/lib/core/config/app_config.dart`).
 
 ### Secrets
 
-Never commit:
-
-- `.env` files
-- Database passwords or connection strings containing credentials
-- SMTP passwords or API keys
-- JWT/session secrets
-- Android signing keystores
-- `key.properties`
-- Production tokens
-
-Use GitHub Actions Secrets or the deployment host's secret/environment configuration for CI and production.
+Never commit `.env` files, database credentials, `SECRET_KEY` values, Android release keystores, or `mobile/android/key.properties`.
 
 ---
 
 ## Running the backend
 
-From `springboot-backend/`:
+From `backend/`:
 
 ```bash
-mvn spring-boot:run
+python manage.py runserver 0.0.0.0:8000
 ```
 
-The local API listens on port `8000` unless overridden by configuration.
+Production WSGI command (used in `backend/Procfile` and `deploy/render.yaml`):
 
-Health endpoint:
+```bash
+gunicorn dms_config.wsgi:application --bind 0.0.0.0:$PORT
+```
+
+Health check endpoint:
 
 ```text
 GET http://localhost:8000/api/v1/health/
 ```
 
-A successful health response should indicate that the application and database are reachable.
+Returns JSON containing `status`, `service`, `database`, and `timezone` (`503` if the database check fails).
 
-To create a local demo organization and Owner account, use the CLI task documented by the backend configuration/README. Use only a local test database and temporary credentials. Never seed demo users into production.
+Useful management commands:
+
+```bash
+python manage.py migrate
+python manage.py seed_demo_org
+python manage.py recover_owner_device --org-code <org_slug> --mobile <owner_mobile>
+python manage.py process_auto_absence [--date YYYY-MM-DD]
+python manage.py purge_attendance_retention [--date YYYY-MM-DD] [--dry-run]
+python manage.py run_attendance_scheduler
+```
 
 ---
 
@@ -496,205 +455,124 @@ flutter pub get
 flutter run --dart-define=DMS_API_BASE_URL=http://10.0.2.2:8000/api/v1
 ```
 
-`10.0.2.2` is the Android Emulator host mapping for a backend running on the development computer. For a physical Android device, use the computer's reachable LAN IP address and ensure the firewall allows the development port.
+`10.0.2.2` maps to the host machine from an Android emulator. On a physical device, use the host's reachable LAN IP address. Always include the `/api/v1` suffix.
 
-The API base URL must include `/api/v1`.
-
-For a locally built release APK:
+For a signed release APK (with `mobile/android/key.properties` and keystore configured):
 
 ```bash
 flutter build apk --release --dart-define=DMS_API_BASE_URL=https://YOUR_API_HOST/api/v1
 ```
 
-Replace the placeholder with the actual API host.
-
-### Android release signing
-
-The release signing identity must remain consistent across updates.
-
-- Preserve the existing release keystore.
-- Preserve the matching `key.properties`.
-- Do not regenerate the keystore for an update to an already distributed app.
-- Do not install a CI fallback-signed APK over the existing production app.
-- Verify that the APK signing certificate matches the currently distributed application before publishing an update.
-
-The signing files are local secrets and must not be committed to Git.
+Preserve the existing release keystore and `key.properties` across updates so signing certificates match installed builds.
 
 ---
 
 ## Testing
 
-### Backend
+### Backend (Django)
 
-Run all backend verification from `springboot-backend/`:
+From `backend/`:
 
 ```bash
-mvn clean verify
+# Quick local run using SQLite
+USE_SQLITE=True python manage.py check
+USE_SQLITE=True python manage.py makemigrations --check --dry-run
+USE_SQLITE=True python manage.py test --verbosity=2
 ```
 
-The test suite uses an isolated test configuration. Tests should not connect to the production Neon database.
+On Windows PowerShell:
+
+```powershell
+$env:USE_SQLITE="True"
+python manage.py check
+python manage.py makemigrations --check --dry-run
+python manage.py test --verbosity=2
+```
+
+To run the PostgreSQL-specific advisory lock concurrency test (`PostgresRetentionConcurrencyTests`), run the test suite against PostgreSQL (as CI does in `.github/workflows/ci-and-apk.yml`).
 
 ### Flutter
 
-Run from `mobile/`:
+From `mobile/`:
 
 ```bash
 flutter analyze
 flutter test
 ```
 
-### Previously verified results
-
-At the time of preparing this README, the Spring Boot migration had passed:
-
-- Maven `clean verify`: 17 tests passed.
-- Flutter `flutter test`: 12 tests passed.
-- Flutter analysis: no errors; informational deprecation notices remained.
-- Local PostgreSQL smoke test: application started, Flyway ran on a dedicated local test database, and the health endpoint returned a successful database status.
-- Local authentication smoke test: seeded test Owner login and authenticated session endpoint succeeded.
-
-These are historical verification results, not a guarantee that every feature has been end-to-end tested on a physical device or in production. Re-run the commands after making changes.
+See [docs/TESTING.md](docs/TESTING.md) for the test suite breakdown and retention cleanup verification steps.
 
 ---
 
 ## Docker and deployment
 
-The repository contains Docker and Nginx deployment configuration.
+### Local Docker Compose (`deploy/docker-compose.yml`)
 
-Planned deployment topology:
+Starts PostgreSQL 16 and the Django backend on port `8000`:
 
-- Spring Boot API runs in a Docker container on an Ubuntu VM.
-- Nginx is the public reverse proxy and handles HTTPS.
-- PostgreSQL remains hosted separately on Neon.
-- Flutter APK distribution is handled independently from backend deployment.
-- GitHub Actions can be used for automated tests and signed Android builds.
-
-Deployment-related files:
-
-```text
-springboot-backend/Dockerfile
-deploy/docker-compose.yml
-deploy/nginx.conf
-docs/springboot/DEPLOYMENT_OCI_DOCKER.md
+```bash
+cd deploy
+docker compose up --build -d
 ```
 
-Before deploying:
+### Production Docker Compose (`deploy/docker-compose.prod.yml`)
 
-1. Configure production environment variables and secrets.
-2. Confirm database network access and TLS settings.
-3. Review Flyway baseline and migration behavior against the actual database schema.
-4. Confirm Hibernate is configured to validate rather than automatically alter the production schema.
-5. Disable duplicate schedulers so only the intended scheduler processes attendance and retention jobs.
-6. Configure Nginx, HTTPS certificates, firewall rules, and health checks.
-7. Verify backups and a recovery procedure.
-8. Run API smoke tests against the deployment.
-9. Build and test the signed Flutter APK against the new API.
-10. Keep the existing backend available until the new backend has passed acceptance testing and the cutover is approved.
+Uses `backend/.env` and exposes optional profiles:
 
-Oracle Cloud is the planned host for the Spring Boot deployment; deployment should be marked complete only after the VM, Docker services, HTTPS, database connectivity, and mobile end-to-end flows are verified.
+```bash
+docker compose -f deploy/docker-compose.prod.yml up --build -d
+# Optional dedicated scheduler (only when external cron is disabled):
+docker compose -f deploy/docker-compose.prod.yml --profile scheduler up -d
+# Optional Nginx reverse proxy (ports 80/443):
+docker compose -f deploy/docker-compose.prod.yml --profile proxy up -d
+```
 
----
+### Render Blueprint (`deploy/render.yaml`)
 
-## Database migration notes
+Provisions:
 
-The existing application used Django with PostgreSQL. The Spring Boot migration is intended to preserve the existing data and mobile API behavior.
+- `dms-backend` — Django + Gunicorn web service (runs `collectstatic` and `migrate --noinput` on build).
+- `dms-auto-absence-ist` — daily cron (`29 18 * * *` / `23:59 IST`).
+- `dms-attendance-retention-ist` — monthly cron (`5 0 1 * *` / `05:35 IST` on the 1st).
 
-Important safeguards:
+Set `DATABASE_URL` in Render before deploying.
 
-- Never drop or recreate the existing database as part of a normal deployment.
-- Never assume `CREATE TABLE IF NOT EXISTS` proves that an existing table has the correct columns, constraints, indexes, or foreign keys.
-- Review `docs/springboot/DATABASE_MIGRATION_GUIDE.md`.
-- Compare the actual database schema with the JPA entities and Flyway migrations.
-- Review Flyway baseline settings before running migrations against a non-empty database.
-- Test migrations on a database copy or dedicated staging database first.
-- Take and verify a database backup before production schema changes.
-- Do not run destructive SQL without confirming the target database and exact affected records.
+### GitHub Actions
 
-The Spring Boot backend uses Flyway for schema migration management and Hibernate validation for entity/schema compatibility.
+- `.github/workflows/ci-and-apk.yml`: Runs `manage.py check`, `manage.py migrate --noinput`, and `manage.py test --verbosity=2` against PostgreSQL 16, followed by `flutter analyze --no-fatal-infos`, `flutter test`, and signed release APK build.
+- `.github/workflows/attendance-cron.yml`: Scheduled daily auto-absence and monthly retention cleanup (supports manual `workflow_dispatch` with `job` and `dry_run` inputs).
 
 ---
 
 ## API overview
 
-The backend exposes versioned REST endpoints under:
+All API endpoints are versioned under `/api/v1/`:
 
-```text
-/api/v1/
-```
-
-The API areas include:
-
-| Area | Responsibility |
+| Prefix | Responsibility |
 |---|---|
-| Health | Application/database health check |
-| Authentication | Login, session validation, and logout/session operations |
-| Organizations | Organization information, settings, and location |
-| Employees | Employee management and device reset operations |
-| Attendance | QR attendance actions, daily status, and attendance workflows |
-| Attendance reports | Employee and monthly attendance summaries |
-| Attendance rules | Organization weekday deduction settings |
-| Holidays | Organization holiday management |
-| Work Outside | Employee requests and Owner decisions |
-| Notifications | Owner notifications |
-| Archives | Excel archive generation, status, verification, and retry |
-| App updates | App release/update metadata |
-
-For endpoint-level request and response details, consult:
-
-- `springboot-backend/README.md`
-- `docs/springboot/API_MAPPING.md`
-
-The API requires authentication for protected routes. Requests from the mobile application use bearer authentication and the device installation header where required.
+| `/api/v1/health/` | Service and database health check |
+| `/api/v1/auth/` | Login, session validation, logout, profile |
+| `/api/v1/organizations/` | Organization list, login employee dropdown, location, QR view/regenerate |
+| `/api/v1/employees/` | Employee CRUD, password reset, device binding reset |
+| `/api/v1/attendance/` | Today's attendance, location/QR check & submit, work outside, monitoring, manual entry, reports, holidays, weekday rules, Owner in-app notifications |
+| `/api/v1/app/` | App version check and APK release metadata management |
 
 ---
 
 ## Security and operational notes
 
-- Enforce organization isolation in backend queries and service methods.
-- Enforce role permissions on the server.
-- Validate all request data.
-- Use parameterized database access through JPA/repositories.
-- Keep credentials outside source control.
-- Use HTTPS outside local development.
-- Avoid logging bearer tokens, passwords, database credentials, or sensitive personal data.
-- Do not persist GPS coordinates when they are only needed for proximity validation.
-- Keep database backups and test restoration procedures.
-- Monitor scheduled archive/retention jobs and failed email deliveries.
-- Ensure only one intended scheduler is active for each scheduled responsibility.
-- Preserve the Android application ID and signing certificate for compatible app updates.
-
----
-
-## Known status and future work
-
-The Spring Boot backend is a migration from the earlier Django implementation. The goal is to retain the existing DMS workflows while moving backend ownership to Java and Spring Boot.
-
-Items that require explicit verification before production cutover include:
-
-- Full schema compatibility with the existing PostgreSQL database.
-- End-to-end testing of all attendance and role-specific flows on physical devices.
-- Production mail configuration and archive delivery.
-- Scheduler ownership and timing.
-- Production HTTPS, monitoring, backups, and recovery.
-- Owner multi-device login behavior, once the planned policy change is implemented and tested.
-- Final signed APK compatibility with the existing installed application.
+- Enforce organization isolation and role permissions on the backend for every endpoint.
+- Keep `DEBUG=False`, strong `SECRET_KEY`, HTTPS proxy settings, and restricted `ALLOWED_HOSTS` / `CORS_ALLOWED_ORIGINS` in production.
+- Do not commit secrets, `.env` files, or Android signing files.
+- Never persist employee GPS coordinates collected solely for proximity verification.
+- Run only one active scheduler for `process_auto_absence` and `purge_attendance_retention`.
+- Always apply migrations via `python manage.py migrate --noinput`; never modify historical migrations already applied in production.
+- Back up PostgreSQL before destructive schema or retention operations.
 
 ---
 
 ## Documentation
 
-Additional technical documentation is maintained in:
-
-```text
-docs/springboot/
-```
-
-- `API_MAPPING.md` — mapping and reference for API endpoints.
-- `DATABASE_MIGRATION_GUIDE.md` — database migration and compatibility guidance.
-- `DEPLOYMENT_OCI_DOCKER.md` — Docker and Oracle Cloud deployment guide.
-
----
-
-## License
-
-Add the license and usage terms applicable to this repository before making the project publicly reusable.
+- [docs/TESTING.md](docs/TESTING.md) — backend/Flutter test suites and retention cleanup testing.
+- [docs/SETUP_AND_DEPLOYMENT.md](docs/SETUP_AND_DEPLOYMENT.md) — setup, deployment, and APK signing guide.
+- [docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md) — API endpoint reference.

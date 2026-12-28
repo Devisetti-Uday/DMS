@@ -1,4 +1,4 @@
-"""Django management command to run calendar-month attendance archival and safe retention cleanup."""
+"""Django management command to permanently delete expired attendance records."""
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -10,8 +10,8 @@ from attendance.services import purge_expired_attendance
 
 class Command(BaseCommand):
     help = (
-        "Archives, validates, stores, and emails expired calendar-month attendance workbooks before "
-        "deleting expired DB rows (Jan on May 1, Feb on Jun 1, Mar on Jul 1, etc.). "
+        "Permanently deletes attendance records strictly older than the calendar-month "
+        "retention cutoff (Jan on May 1, Feb on Jun 1, Mar on Jul 1, etc.). "
         "Supports --dry-run to preview without modifying data."
     )
 
@@ -24,7 +24,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Preview which months and record counts would be archived/deleted without modifying anything.",
+            help="Preview which months and record counts would be deleted without modifying anything.",
         )
 
     def handle(self, *args, **options):
@@ -43,7 +43,7 @@ class Command(BaseCommand):
         if dry_run:
             self.stdout.write(
                 self.style.WARNING(
-                    "DRY RUN (no records archived, emailed, or deleted)\n"
+                    "DRY RUN (no records deleted)\n"
                     f"  Current IST Date: {result['evaluated_date']}\n"
                     f"  Retention Cutoff (strictly before): {result['cutoff_exclusive_date']}\n"
                     f"  Affected Attendance Months: {months_str}\n"
@@ -54,26 +54,30 @@ class Command(BaseCommand):
                     f"  Total Affected Records: {result['total_affected_records']}"
                 )
             )
-            for org_info in result.get("organizations_preview", []):
-                self.stdout.write(
-                    f"  - {org_info['organization']} ({org_info['month']}): "
-                    f"verified_email={org_info['verified_email'] or 'NONE/UNVERIFIED'}"
+            return
+
+        errors = result.get("errors", [])
+        summary = (
+            f"Attendance retention cleanup completed ({result['evaluated_date']}, "
+            f"cutoff < {result['cutoff_exclusive_date']}, months: {months_str}): "
+            f"deleted records={result['deleted_records']}, "
+            f"statuses={result['deleted_daily_statuses']}, "
+            f"work_outside={result['deleted_work_outside_requests']}, "
+            f"audits={result['deleted_manual_audits']}, "
+            f"errors={len(errors)}"
+        )
+
+        if errors:
+            self.stderr.write(self.style.ERROR(summary))
+            for err in errors:
+                self.stderr.write(
+                    self.style.ERROR(
+                        f"  - org_id={err['organization_id']} month={err['month']}: {err['error']}"
+                    )
                 )
-        else:
-            self.stdout.write(
-                self.style.SUCCESS(
-                    f"Attendance archival & retention completed ({result['evaluated_date']}, "
-                    f"cutoff < {result['cutoff_exclusive_date']}, months: {months_str}): "
-                    f"deleted records={result['deleted_records']}, "
-                    f"statuses={result['deleted_daily_statuses']}, "
-                    f"work_outside={result['deleted_work_outside_requests']}, "
-                    f"audits={result['deleted_manual_audits']}"
-                )
+            raise CommandError(
+                f"Attendance retention cleanup finished with {len(errors)} error(s). "
+                "Failed months were rolled back and can be safely retried."
             )
-            for exp in result.get("archived_exports", []):
-                self.stdout.write(
-                    f"  - {exp['organization']} ({exp['month']}): "
-                    f"verified={exp['archive_verified']}, email={exp['email_status']}, "
-                    f"db_deleted={exp['db_deleted']}"
-                    + (f" | {exp['failure_details']}" if exp.get("failure_details") else "")
-                )
+
+        self.stdout.write(self.style.SUCCESS(summary))

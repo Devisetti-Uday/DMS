@@ -4,7 +4,6 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from attendance.models import (
-    AttendanceArchiveExport,
     AttendanceDailyStatus,
     AttendanceEventType,
     AttendanceRecord,
@@ -225,35 +224,6 @@ class OwnerNotificationSerializer(serializers.ModelSerializer):
         if obj.work_outside_request and obj.work_outside_request.requested_at:
             return format_ist_time(obj.work_outside_request.requested_at)
         return None
-
-    def get_created_at_ist(self, obj):
-        return timezone.localtime(obj.created_at).strftime("%Y-%m-%d %I:%M %p")
-
-
-class AttendanceArchiveExportSerializer(serializers.ModelSerializer):
-    email_status_display = serializers.CharField(source="get_email_status_display", read_only=True)
-    created_at_ist = serializers.SerializerMethodField()
-
-    class Meta:
-        model = AttendanceArchiveExport
-        fields = [
-            "id",
-            "report_year",
-            "report_month",
-            "file_name",
-            "file_size_bytes",
-            "employee_count",
-            "attendance_record_count",
-            "email_destination",
-            "email_status",
-            "email_status_display",
-            "email_sent_at",
-            "archive_verified",
-            "db_deleted",
-            "db_deleted_at",
-            "failure_details",
-            "created_at_ist",
-        ]
 
     def get_created_at_ist(self, obj):
         return timezone.localtime(obj.created_at).strftime("%Y-%m-%d %I:%M %p")

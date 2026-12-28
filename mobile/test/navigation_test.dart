@@ -96,7 +96,7 @@ void main() {
       // Options near the top of the Owner Profile.
       expect(find.text('My Profile'), findsOneWidget);
       expect(find.text('Employee Management'), findsOneWidget);
-      expect(find.text('Organization Email'), findsOneWidget);
+      expect(find.text('Organization Email'), findsNothing);
 
       // Scroll to Attendance Rules.
       await tester.scrollUntilVisible(

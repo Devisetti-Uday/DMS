@@ -12,7 +12,7 @@ from attendance.services import process_auto_absence, purge_expired_attendance
 class Command(BaseCommand):
     help = (
         "Runs the dedicated IST attendance scheduler (23:59 IST auto-absence daily, "
-        "00:15 IST monthly archive + retention on day 1). "
+        "00:15 IST monthly retention cleanup on day 1). "
         "Do NOT run simultaneously with GitHub Actions cron or ENABLE_IN_PROCESS_SCHEDULER=True."
     )
 

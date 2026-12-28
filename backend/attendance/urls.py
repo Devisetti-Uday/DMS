@@ -3,8 +3,6 @@ from attendance.views import (
     OrganizationHolidayDeleteView,
     OrganizationHolidayListCreateView,
     OrganizationAttendanceRuleView,
-    OwnerArchiveExportListView,
-    OwnerArchiveRetryEmailView,
     OwnerEmployeeDayDetailView,
     OwnerEmployeeMonthlyReportView,
     OwnerManualAbsenceView,
@@ -73,11 +71,5 @@ urlpatterns = [
         "notifications/<int:notification_id>/handled/",
         OwnerNotificationMarkHandledView.as_view(),
         name="attendance-notifications-mark-handled",
-    ),
-    path("archives/", OwnerArchiveExportListView.as_view(), name="attendance-archives-list"),
-    path(
-        "archives/<int:archive_id>/retry-email/",
-        OwnerArchiveRetryEmailView.as_view(),
-        name="attendance-archives-retry-email",
     ),
 ]

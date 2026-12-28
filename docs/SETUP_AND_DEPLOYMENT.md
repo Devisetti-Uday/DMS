@@ -2,10 +2,10 @@
 
 ## 1. Local Backend Setup (Django + PostgreSQL)
 
-1. Install PostgreSQL 16 and create the database/user:
+1. Install PostgreSQL 16 and create the database/user (replace the placeholder password with a strong secret matching `backend/.env`):
    ```sql
    CREATE DATABASE dms_db;
-   CREATE USER dms_user WITH PASSWORD 'dms_password';
+   CREATE USER dms_user WITH PASSWORD 'replace-with-strong-password';
    GRANT ALL PRIVILEGES ON DATABASE dms_db TO dms_user;
    ```
 2. Configure environment variables in `backend/.env` (copy from `backend/.env.example`):
@@ -23,12 +23,14 @@
    ```
 4. Seed an initial Organization and Owner account:
    ```bash
-   python manage.py seed_demo_org \
-     --org-name "Sri Sai Distributors" \
-     --owner-name "Rajesh Sharma" \
-     --owner-mobile "9876543210" \
-     --owner-password "StrongOwnerPassword123"
+   python manage.py seed_demo_org
    ```
+   This command runs interactively and prompts for:
+   - Organization name
+   - Owner name
+   - Owner mobile number
+   - Owner password and confirmation
+   - Optional organization latitude and longitude
 5. Start the development server:
    ```bash
    python manage.py runserver 0.0.0.0:8000
@@ -50,18 +52,18 @@
    - `dms-postgres` (PostgreSQL database)
    - `dms-backend` (Django + Gunicorn web service)
    - `dms-auto-absence-ist` (Cron job running `python manage.py process_auto_absence` at `23:59` IST / `18:29` UTC)
-4. Run `python manage.py seed_demo_org ...` or `python manage.py createsuperuser` via Render Shell to register your initial organization & Owner.
+4. From the backend directory in Render Shell, run the interactive setup command required to create the initial organization and Owner account:
+   ```bash
+   python manage.py seed_demo_org
+   ```
 
 ### Option B: Docker Compose (`deploy/docker-compose.yml`)
 ```bash
 cd deploy
 docker compose up --build -d
-docker compose exec backend python manage.py seed_demo_org \
-  --org-name "Metro Distributors" \
-  --owner-name "Owner Name" \
-  --owner-mobile "9876543210" \
-  --owner-password "StrongPassword123"
+docker compose exec backend python manage.py seed_demo_org
 ```
+Note: `docker compose exec backend python manage.py seed_demo_org` is an interactive command and requires an available terminal with the Docker Compose `backend` service running.
 
 ---
 
